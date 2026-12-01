@@ -7,6 +7,7 @@
 #include <Headers/kern_disasm.hpp>
 #include "kern_xelp_device.hpp"
 #include "kern_xe_data_access.hpp"
+#include "kern_xepm.hpp"
 #include "kern_backlight_profile.hpp"
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_iokit.hpp>
@@ -57,6 +58,7 @@ void XeHost::captureFirmware() {
 }
 void XeHost::processKernel(KernelPatcher &patcher) {
  kernelProcessed=true;
+ xePmInstall(patcher);
  auto info=DeviceInfo::create();if(!info)return;
  auto gpu=OSDynamicCast(IOPCIDevice,info->videoBuiltin);
  // Match WEG ordering: PCI config reads require a published IOPCIDevice.

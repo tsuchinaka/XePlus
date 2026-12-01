@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Exercise Tiger Lake-U / UHD G4 -wex-pmg4 helpers and optional kernel binary match."""
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+XEPM_CPP = (ROOT / 'WhateverXe/kern_xepm.cpp').read_text()
+HOST_CPP = (ROOT / 'WhateverXe/kern_host.cpp').read_text()
+
+assert 'checkKernelArgument("-wex-pmg4")' in XEPM_CPP
+assert 'int gXpEpp = -1;' in XEPM_CPP
+assert 'WEXPowerProfile' in XEPM_CPP
+assert 'xePmInstall(patcher);' in HOST_CPP
+
+HARNESS = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#include "kern_xepm.hpp"
+
+static void placeHwpFn(std::vector<uint8_t> &buf, uint32_t off) {
+	static constexpr uint8_t kPrologue[8] = {
+		0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x89, 0xFB
+	};
+	static constexpr uint8_t kWrMsr774[12] = {
+		0x89, 0xF8, 0xC1, 0xEA, 0x18, 0xB9, 0x74, 0x07, 0x00, 0x00, 0x0F, 0x30
+	};
+	std::memcpy(buf.data() + off, kPrologue, sizeof(kPrologue));
+	std::memcpy(buf.data() + off + XEPM::kHwpWrOffset, kWrMsr774, sizeof(kWrMsr774));
+}
+
+int main() {
+	// 1. Bounded HWP writer signature scan (Sequoia +0x1140, Tahoe +0x1190, negative & ambiguity checks)
+	{
+		std::vector<uint8_t> buf(0x1800, 0x90);
+		assert(XEPM::findHwpWriteFunction(buf.data(), buf.size()) == 0);
+
+		placeHwpFn(buf, 0x1140);
+		assert(XEPM::findHwpWriteFunction(buf.data(), buf.size()) == 0x1140);
+
+		// Corrupt one byte of wrmsr 0x774 -> must fail
+		buf[0x1140 + XEPM::kHwpWrOffset + 6] = 0x72;
+		assert(XEPM::findHwpWriteFunction(buf.data(), buf.size()) == 0);
+
+		// Tahoe offset +0x1190
+		std::fill(buf.begin(), buf.end(), 0x90);
+		placeHwpFn(buf, 0x1190);
+		assert(XEPM::findHwpWriteFunction(buf.data(), buf.size()) == 0x1190);
+
+		// Duplicate matches -> ambiguous, must refuse (return 0)
+		placeHwpFn(buf, 0x1140);
+		assert(XEPM::findHwpWriteFunction(buf.data(), buf.size()) == 0);
+
+		// Out-of-window hit -> ignored
+		std::fill(buf.begin(), buf.end(), 0x90);
+		placeHwpFn(buf, 0x0F00);
+		assert(XEPM::findHwpWriteFunction(buf.data(), buf.size()) == 0);
+	}
+
+	// 2. HWP request EPP update preserves all other bits (including Package Control bit 42)
+	{
+		const uint64_t stock = (1ULL << 42) | (0x80ULL << 24) | (0x00ULL << 16) | (0x29ULL << 8) | 0x04ULL;
+		assert(XEPM::computeHwpRequest(stock, -1) == stock);
+		assert(XEPM::computeHwpRequest(stock, 256) == stock);
+		assert(XEPM::computeHwpRequest(stock, -42) == stock);
+
+		const uint64_t balanced = XEPM::computeHwpRequest(stock, 0x40);
+		assert((balanced & ~(0xFFULL << 24)) == (stock & ~(0xFFULL << 24)));
+		assert(((balanced >> 24) & 0xFFU) == 0x40U);
+
+		const uint64_t perf = XEPM::computeHwpRequest(stock, 0);
+		assert(((perf >> 24) & 0xFFU) == 0x00U);
+		assert((perf & (1ULL << 42)) != 0);
+	}
+
+	// 3. Intel SDM CPUID.05H.EDX decoding on Tiger Lake i3-1115G4 (0x11121020)
+	{
+		const uint32_t tglEdx = 0x11121020U;
+		assert(XEPM::mwaitHintSupported(tglEdx, 0x00));  // C1
+		assert(XEPM::mwaitHintSupported(tglEdx, 0x01));  // C1E
+		assert(!XEPM::mwaitHintSupported(tglEdx, 0x10)); // C3 absent on TGL
+		assert(XEPM::mwaitHintSupported(tglEdx, 0x20));  // C6
+		assert(XEPM::mwaitHintSupported(tglEdx, 0x30));  // C7
+		assert(XEPM::mwaitHintSupported(tglEdx, 0x31));  // C7 sub 1
+		assert(!XEPM::mwaitHintSupported(tglEdx, 0x33)); // C7s absent on i3-1115G4
+		assert(XEPM::mwaitHintSupported(tglEdx, 0x40));  // C8
+		assert(XEPM::mwaitHintSupported(tglEdx, 0x50));  // C9
+		assert(XEPM::mwaitHintSupported(tglEdx, 0x60));  // C10
+	}
+
+	// 4. Sequoia tbl3_460 replay (C10/C9/C8/C7s/C7 disabled, C6/C3/C1E/C1 enabled)
+	{
+		XEPM::CStateEntry tbl3[] = {
+			{1000, 0x60, 0, 0, 2600000ULL},
+			{ 900, 0x50, 0, 0, 1000000ULL},
+			{ 800, 0x40, 0, 0, 1000000ULL},
+			{ 701, 0x33, 0, 0, 1000000ULL},
+			{ 700, 0x31, 0, 0, 1000000ULL},
+			{ 600, 0x20, 1, 0,  100000ULL},
+			{ 300, 0x10, 1, 0,   66000ULL},
+			{ 101, 0x01, 1, 0,   20000ULL},
+			{ 100, 0x00, 1, 0,       0ULL},
+		};
+		const auto res = XEPM::tuneCStateTable(tbl3, 9, 0x11121020U);
+		assert(res.valid);
+		assert(res.enabled == 2);           // C10 + C8
+		assert(res.disabled == 1);          // C3
+		assert(res.thresholdAdjusted == 1); // C8: 1000000 -> 300000
+		assert(tbl3[0].enabled == 1 && tbl3[0].threshold == 2600000ULL);
+		assert(tbl3[1].enabled == 0); // C9 untouched
+		assert(tbl3[2].enabled == 1 && tbl3[2].threshold == 300000ULL);
+		assert(tbl3[3].enabled == 0); // C7s unsupported
+		assert(tbl3[5].enabled == 1 && tbl3[5].threshold == 100000ULL);
+		assert(tbl3[6].enabled == 0); // C3 disabled
+		assert(tbl3[8].enabled == 1); // C1 terminator preserved
+
+		// Idempotent on second pass (60 s timer re-check)
+		const auto res2 = XEPM::tuneCStateTable(tbl3, 9, 0x11121020U);
+		assert(res2.valid && res2.enabled == 0 && res2.disabled == 0 && res2.thresholdAdjusted == 0);
+	}
+
+	// 5. Sequoia tbl6_680 replay (ICL 5 ms thresholds + C3 enabled)
+	{
+		XEPM::CStateEntry tbl6[] = {
+			{1000, 0x60, 1, 0, 5000000ULL},
+			{ 900, 0x50, 1, 0, 5000000ULL},
+			{ 800, 0x40, 1, 0, 5000000ULL},
+			{ 701, 0x33, 1, 0, 5000000ULL},
+			{ 700, 0x31, 1, 0, 5000000ULL},
+			{ 600, 0x20, 1, 0, 1000000ULL},
+			{ 300, 0x10, 1, 0, 1000000ULL},
+			{ 101, 0x01, 1, 0, 1000000ULL},
+			{ 100, 0x00, 1, 0,       0ULL},
+		};
+		const auto res = XEPM::tuneCStateTable(tbl6, 9, 0x11121020U);
+		assert(res.valid);
+		assert(res.disabled == 2); // C3 + C7s
+		assert(res.thresholdAdjusted == 3); // C10, C8, C6
+		assert(tbl6[0].threshold == 2600000ULL);
+		assert(tbl6[2].threshold == 300000ULL);
+		assert(tbl6[3].enabled == 0); // C7s unsupported
+		assert(tbl6[5].threshold == 100000ULL);
+		assert(tbl6[6].enabled == 0); // C3 unsupported
+	}
+
+	// 6. Corrupt table rejected without mutation
+	{
+		XEPM::CStateEntry bad[] = {
+			{9999, 0x60, 0, 0, 5000000ULL},
+			{ 100, 0x00, 1, 0,       0ULL},
+		};
+		const auto res = XEPM::tuneCStateTable(bad, 2, 0x11121020U);
+		assert(!res.valid);
+		assert(bad[0].enabled == 0 && bad[0].threshold == 5000000ULL);
+	}
+
+	// 7. Driverless Tiger Lake auxiliary PCI device allowlist
+	{
+		for (uint16_t dev : {0x9A03U, 0x9A11U, 0x9A19U, 0x9A1BU, 0x9A1DU, 0xA0FCU}) {
+			assert(XEPM::isDriverlessTglD3Device(0x8086, dev));
+			assert(!XEPM::isDriverlessTglD3Device(0x10DE, dev));
+		}
+		for (uint16_t dev : {0x9A78U, 0x9A49U, 0x9A40U, 0xA0C8U, 0xA0EDU, 0x9A14U}) {
+			assert(!XEPM::isDriverlessTglD3Device(0x8086, dev));
+		}
+	}
+	return 0;
+}
+'''
+
+with tempfile.TemporaryDirectory(prefix='wex-pmg4-') as tmp:
+    tmp_path = Path(tmp)
+    cpp, exe = tmp_path / 'test.cpp', tmp_path / 'test'
+    cpp.write_text(HARNESS)
+    subprocess.run([
+        'clang++', '-std=c++17', '-O1', '-g', '-fsanitize=address,undefined',
+        '-fno-omit-frame-pointer', '-Wall', '-Wextra',
+        '-I' + str(ROOT / 'WhateverXe'), str(cpp), '-o', str(exe)
+    ], check=True)
+    subprocess.run([str(exe)], check=True)
+
+# Optional real host kernel binary verification when path is passed
+if len(sys.argv) > 1:
+    kpath = Path(sys.argv[1])
+    kdata = kpath.read_bytes()
+    nm_out = subprocess.check_output(['nm', str(kpath)], text=True)
+    pstate_va = None
+    cstate_va = None
+    for line in nm_out.splitlines():
+        parts = line.split()
+        if len(parts) == 3:
+            if parts[2] == '_xcpm_enable_pstate_ctrs':
+                pstate_va = int(parts[0], 16)
+            elif parts[2] == '_xcpm_cstate_table':
+                cstate_va = int(parts[0], 16)
+    assert pstate_va is not None and cstate_va is not None, 'missing XCPM symbols in kernel'
+    ncmds = struct.unpack_from('<I', kdata, 16)[0]
+    off = 32
+    pstate_fo = None
+    for _ in range(ncmds):
+        cmd, sz = struct.unpack_from('<II', kdata, off)
+        if cmd == 0x19:
+            vmaddr, vmsize, fileoff, _ = struct.unpack_from('<QQQQ', kdata, off + 24)
+            if vmaddr <= pstate_va < vmaddr + vmsize:
+                pstate_fo = fileoff + (pstate_va - vmaddr)
+                break
+        off += sz
+    assert pstate_fo is not None, 'could not map _xcpm_enable_pstate_ctrs to file offset'
+    window = kdata[pstate_fo:pstate_fo + 0x1600]
+    prologue = bytes([0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x89, 0xFB])
+    wrmsr774 = bytes([0x89, 0xF8, 0xC1, 0xEA, 0x18, 0xB9, 0x74, 0x07, 0x00, 0x00, 0x0F, 0x30])
+    hits = [
+        o for o in range(0x1000, 0x1401)
+        if window[o:o + 8] == prologue and window[o + 0x168:o + 0x168 + 12] == wrmsr774
+    ]
+    assert len(hits) == 1, f'expected unique HWP write function match, got {hits}'
+    print(f'tgl_pmg4: CPU tests passed + kernel binary verified unique HWP writer at +{hex(hits[0])}')
+else:
+    print('tgl_pmg4: CPU tests passed')
