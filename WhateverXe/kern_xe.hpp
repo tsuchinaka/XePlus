@@ -121,6 +121,8 @@ private:
     bool display12SmallGTDetected {},display12SmallGTReady {};
     bool tglGT2Detected {},tglGT2Ready {};
     XELP::GTResources tglGT2Resources;
+    bool tglG4RPCapsReady {};
+    XELP::RPCaps tglG4RPCaps {};
     bool mobilePrimaryVCS2 {};
     bool adlsDisplaySelected {},adlsDisplayHooksReady {};
     bool adlsPortInitReady {},tglHPDHookReady {};

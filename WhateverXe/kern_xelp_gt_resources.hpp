@@ -8,6 +8,34 @@ struct GTResources {
 };
 using SmallGTResources = GTResources;
 
+// Tiger Lake UHD Graphics G4 (PCI 9A78). TGL PRM Vol4: one slice, 3 DSS,
+// 6 native subslices, 48 EU, 6 L3 banks (2880 KiB at 480 KiB/bank) and 384 KiB URB.
+// This is not the 9A49 donor (80/96 EU, 8 banks, 3840 KiB L3). A failed fuse
+// readout must not replace these with zero.
+struct G4Caps {
+    static constexpr uint32_t eus = 48, dss = 3, nativeSubslices = 6, l3Banks = 6, urbKiB = 384, l3CacheKiB = 2880;
+    static constexpr uint32_t platformID = 0x9A780000, donorPlatformID = 0x9A490000;
+};
+static_assert(G4Caps::urbKiB == 64 * G4Caps::l3Banks, "URB capacity is 64 KiB per L3 bank");
+static_assert(G4Caps::l3CacheKiB == 480 * G4Caps::l3Banks, "Gen12 LP L3 cache is 480 KiB per L3 bank");
+static_assert(G4Caps::nativeSubslices == 2 * G4Caps::dss, "one DSS is two native subslices");
+static_assert(G4Caps::l3Banks != 8, "G4 must not inherit the donor 8-bank URB layout");
+
+struct RPCaps {
+    uint32_t minMHz {}, baseMHz {}, maxMHz {}, raw {};
+};
+// Gen12 GEN6_RP_STATE_CAP (0x145998): RP0[7:0], RP1[15:8], RPn[23:16] in 50 MHz
+// policy units (Linux v6.12 intel_rps.c; same bounds as tglHostRPSEncode).
+inline bool decodeRPCaps(uint32_t raw, RPCaps &out) {
+    out = {};
+    if (raw == UINT32_MAX) return false;
+    const uint32_t hi = raw & 0xFFU, base = (raw >> 8) & 0xFFU, lo = (raw >> 16) & 0xFFU;
+    if (!lo || lo > hi || hi > 85) return false;
+    if (base && (base < lo || base > hi)) return false;
+    out = {lo * 50U, base * 50U, hi * 50U, raw};
+    return true;
+}
+
 // Gen12 SSEU: one slice, up to two DSS in these small GT SKUs, one disable
 // bit per EU pair. Native subslices are twice the DSS population. Preserve
 // the physical LP backend; capacity is independent of the PCI product label.

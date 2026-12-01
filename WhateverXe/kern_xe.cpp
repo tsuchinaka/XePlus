@@ -4603,6 +4603,14 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
                     XELP::primaryMobileVideoEngine(gt.fuses[4]) == XELP::VideoEngine::VCS2;
                 physicalGPU->setProperty("TGLGT2Qualified",tglGT2Ready);
                 physicalGPU->setProperty("TGLGT2Boot",&gt,sizeof(gt));
+                if (xeProfile.gt == XELP::GT::TGLG4) {
+                    tglG4RPCapsReady = XELP::decodeRPCaps(io.read(0x145998), tglG4RPCaps);
+                    if (tglG4RPCapsReady) {
+                        uint32_t freqCaps[] {1, tglG4RPCaps.minMHz, tglG4RPCaps.baseMHz,
+                            tglG4RPCaps.maxMHz, tglG4RPCaps.raw};
+                        physicalGPU->setProperty("WEXG4FreqCaps", freqCaps, sizeof(freqCaps));
+                    }
+                }
             }
             if(display12SmallGTDetected)physicalGPU->setProperty(adlsDisplaySelected?"ADLSGTQualified":"XELPSmallGTQualified",display12SmallGTReady);
             if(display12SmallGTDetected)physicalGPU->setProperty(adlsDisplaySelected?"ADLSGTBoot":"XELPSmallGTBoot",&gt,sizeof(gt));
@@ -4664,8 +4672,15 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 			tglVMPrepare(patcher,pci);
 			tglPrepareMMIOUC(patcher,pci);
 			// Shared donor framebuffer template; preserve the physical UP3/UP4 PCI ID.
-			uint32_t platform = 0x9A490000;
+			// Keep 9A490000 on G4. This machine's internal panel is online with that
+			// value, and 9A780000 is not a validated framebuffer platform.
+			uint32_t platform = XELP::tglFramebufferPlatformID(xeProfile.gt);
 			pci->setProperty("AAPL,ig-platform-id", &platform, sizeof(platform));
+			if (xeProfile.gt == XELP::GT::TGLG4) {
+				uint32_t caps[] {1, XELP::G4Caps::eus, XELP::G4Caps::dss,
+					XELP::G4Caps::nativeSubslices, XELP::G4Caps::l3Banks, XELP::G4Caps::urbKiB};
+				pci->setProperty("WEXG4CompilerCaps", caps, sizeof(caps));
+			}
 			// Preserve firmware power/ownership; no MMIO writes. The guarded20G
             // route first qualifies the shared writable BAR map. All-ones FIA
             // reads are unavailable, not connected ports.
@@ -4690,7 +4705,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 					mmio->release();
 				}
 			}
-			SYSLOG("igfx", "TGL donor path enabled for PCI 8086:%04x, platform 9A490000", pci->configRead16(2));
+			SYSLOG("igfx", "TGL donor path enabled for PCI 8086:%04x, platform %08x", pci->configRead16(2), platform);
 		} else {
 			SYSLOG("igfx", "TGL experiment rejected: kernel or physical PCI identity mismatch");
 		}
@@ -12268,17 +12283,20 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// Preserve the native assignment and all unrelated topology fields.
 			static const uint8_t urbFind[] {0x83,0xFE,0x01,0x75,0x59,0x83,0xFA,0x0C,0x75,0x54,0x41,0xC7,0x87,0x64,0x11,0x00,0x00,0x08,0x00,0x00,0x00};
 			static const uint8_t urbReplace[] {0x83,0xFE,0x01,0x75,0x59,0x83,0xFA,0x0A,0x72,0x54,0x41,0xC7,0x87,0x64,0x11,0x00,0x00,0x08,0x00,0x00,0x00};
-			// G4 (9A78) is GT2 with 3 DSS / 6 native subslices and 6 L3 banks
-			// (TGL PRM Vol4 p3/p9). Keep the 80/96-EU patch byte-for-byte.
+			// G4 (9A78) is 3 DSS / 6 native subslices / 6 L3 banks (TGL PRM Vol4).
+			// A failed GT2 readout is stored as zero resources. Copying those zeros
+			// would publish 0 URB banks and the MTL allocator underflows. Keep the
+			// 80/96-EU patch byte-for-byte for every other GT2.
 			static const uint8_t urbReplaceG4[] {0x83,0xFE,0x01,0x75,0x59,0x83,0xFA,0x06,0x75,0x54,0x41,0xC7,0x87,0x64,0x11,0x00,0x00,0x06,0x00,0x00,0x00};
 			// Small GT families keep LP silicon selector2. Validate the actual
 			// native subslice count and publish the separately admitted L3 capacity.
 			uint8_t urbReplaceAlderLakeN[] {0x83,0xFE,0x01,0x75,0x59,0x83,0xFA,0x04,0x75,0x54,0x41,0xC7,0x87,0x64,0x11,0x00,0x00,0x04,0x00,0x00,0x00};
+			const bool g4URB = xeProfile.gt == XELP::GT::TGLG4;
 			if (adlnDetected) { urbReplaceAlderLakeN[7]=adlnNativeSubslices;urbReplaceAlderLakeN[17]=adlnL3Banks; }
             if(display12SmallGTDetected) {urbReplaceAlderLakeN[7]=display12SmallGT.nativeSubslices;urbReplaceAlderLakeN[17]=display12SmallGT.l3Banks;}
-            if(tglGT2Detected) {urbReplaceAlderLakeN[7]=tglGT2Resources.nativeSubslices;urbReplaceAlderLakeN[17]=tglGT2Resources.l3Banks;}
-			const auto urbReplacement = (adlnDetected || XELP::display12SmallGT(xeProfile.gt) || tglGT2Detected) ? urbReplaceAlderLakeN :
-				(xeProfile.gt==XELP::GT::TGLG4 ? urbReplaceG4 : urbReplace);
+            if(tglGT2Detected && !g4URB) {urbReplaceAlderLakeN[7]=tglGT2Resources.nativeSubslices;urbReplaceAlderLakeN[17]=tglGT2Resources.l3Banks;}
+			const uint8_t *urbReplacement = g4URB ? urbReplaceG4 :
+				((adlnDetected || XELP::display12SmallGT(xeProfile.gt) || tglGT2Detected) ? urbReplaceAlderLakeN : urbReplace);
 			auto gpuInfo=patcher.solveSymbol<mach_vm_address_t>(index,
 				"__ZN16IntelAccelerator10getGPUInfoEv",address,size);
 			auto urbSite=reinterpret_cast<uint8_t *>(address+0x28781);
@@ -12291,6 +12309,51 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				urbReady=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(urbSite,urbReplacement,sizeof(urbFind));
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLURBBankTopologyReady",urbReady);
+			// G4 (9A78) has 6 L3 banks (2880 KiB at 480 KiB/bank), not the donor's
+			// hardcoded 8-bank 3840 KiB (0xF00) in initHardwareCaps (hwInfo+0x50).
+			if (g4URB && urbReady) {
+				static const uint8_t l3Find[] {0xC7,0x83,0x60,0x11,0x00,0x00,0x00,0x0F,0x00,0x00};
+				static const uint8_t l3Replace[] {0xC7,0x83,0x60,0x11,0x00,0x00,
+					static_cast<uint8_t>(XELP::G4Caps::l3CacheKiB & 0xFFU),
+					static_cast<uint8_t>((XELP::G4Caps::l3CacheKiB >> 8) & 0xFFU),0x00,0x00};
+				auto initCaps=patcher.solveSymbol<mach_vm_address_t>(index,
+					"__ZN16IntelAccelerator16initHardwareCapsEv",address,size);
+				auto l3Site=reinterpret_cast<uint8_t *>(address+0x2A752);
+				bool g4L3CacheReady=initCaps==address+0x2A666 && size>0x2A75C &&
+					!memcmp(l3Site,l3Find,sizeof(l3Find));
+				patcher.clearError();
+				if (g4L3CacheReady) {
+					KernelPatcher::LookupPatch patch {currentGraphics,l3Find,l3Replace,sizeof(l3Find),1};
+					patcher.applyLookupPatch(&patch,l3Site,sizeof(l3Find)+1);
+					g4L3CacheReady=patcher.getError()==KernelPatcher::Error::NoError &&
+						!memcmp(l3Site,l3Replace,sizeof(l3Find));
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLG4L3CacheSizeReady",g4L3CacheReady);
+				patcher.clearError();
+			}
+			// getGPUInfo hardcodes fMaxFrequencyInMhz=1000 / fMinFrequencyInMhz=450
+			// (hwInfo+0x40/+0x44). On G4, publish the hardware GEN6_RP_STATE_CAP
+			// range read from 0x145998 (e.g. 1250/100 MHz) so telemetry/clients
+			// observe the real RP0/RPn envelope.
+			if (g4URB && urbReady && tglG4RPCapsReady) {
+				static const uint8_t freqFind[] {0x48,0xB8,0xE8,0x03,0x00,0x00,0xC2,0x01,0x00,0x00};
+				uint8_t freqReplace[] {0x48,0xB8,
+					static_cast<uint8_t>(tglG4RPCaps.maxMHz & 0xFFU),
+					static_cast<uint8_t>((tglG4RPCaps.maxMHz >> 8) & 0xFFU),0x00,0x00,
+					static_cast<uint8_t>(tglG4RPCaps.minMHz & 0xFFU),
+					static_cast<uint8_t>((tglG4RPCaps.minMHz >> 8) & 0xFFU),0x00,0x00};
+				auto freqSite=reinterpret_cast<uint8_t *>(address+0x286DE);
+				bool g4FreqCapsReady=size>0x286E8 && !memcmp(freqSite,freqFind,sizeof(freqFind));
+				patcher.clearError();
+				if (g4FreqCapsReady) {
+					KernelPatcher::LookupPatch patch {currentGraphics,freqFind,freqReplace,sizeof(freqFind),1};
+					patcher.applyLookupPatch(&patch,freqSite,sizeof(freqFind)+1);
+					g4FreqCapsReady=patcher.getError()==KernelPatcher::Error::NoError &&
+						!memcmp(freqSite,freqReplace,sizeof(freqFind));
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLG4FreqCapsReady",g4FreqCapsReady);
+				patcher.clearError();
+			}
             // getGPUInfo enumerates physical engines from 0x9140. Keep its mask
             // and descriptors. Select that same engine for the startup context
             // and for each media client's ring before native FIFO allocation.

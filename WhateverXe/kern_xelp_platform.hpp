@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include "kern_xelp_devices.hpp"
 #include "kern_xelp_display_resources.hpp"
+#include "kern_xelp_gt_resources.hpp"
 namespace XELP {
 struct Profile {
     uint32_t identity {}, revision {}; // Physical config-space identity, never spoofed.
@@ -133,5 +134,11 @@ inline bool same(const ProbeConfig &a,const ProbeConfig &b) {
 }
 using ConfigureProbe = bool (*)(void *,const ProbeConfig *);
 using ProbePort = uint32_t (*)(void *);
+// 9A49 is the donor framebuffer template. The running 9A78 panel is lit by
+// that ID; the framebuffer has no validated 9A78 platform entry. Do not
+// replace it. Compiler topology is WEXG4CompilerCaps plus the 6-bank URB store.
+inline uint32_t tglFramebufferPlatformID(GT) {
+    return G4Caps::donorPlatformID;
+}
 }
 #endif

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Replay physical TGL GT2 admission and fuse-derived production URB stores."""
+"""Replay physical TGL GT2 admission and fuse-derived production URB stores.
+
+9A78 is G4, not the 80/96 EU donor. Its production patch is the PRM 6-subslice /
+6-bank store even when a failed readout left the fuse resources at zero. Other
+GT2 IDs keep the fuse-derived bank count. This does not execute IGC or a GPU.
+"""
 import hashlib,re,subprocess,sys,tempfile
 from pathlib import Path
 r=Path(__file__).resolve().parents[1]
@@ -33,7 +38,12 @@ void check(unsigned id,unsigned rev,unsigned dss,unsigned banks,unsigned media,u
  assert(XELP::decodeMobileGT(fuses,tglGT2Resources));
  bool adlnDetected=false;unsigned adlnNativeSubslices=0,adlnL3Banks=0;
  BODY
- assert(urbReplacement==urbReplaceAlderLakeN);
+ const bool g4=id==0x9A78;
+ assert(g4==(urbReplacement==urbReplaceG4));
+ assert(!g4==(urbReplacement==urbReplaceAlderLakeN));
+ if(g4)assert(urbReplaceG4[7]==XELP::G4Caps::nativeSubslices && urbReplaceG4[17]==XELP::G4Caps::l3Banks);
+ const unsigned expectSS=g4?XELP::G4Caps::nativeSubslices:2*expectedDSS;
+ const unsigned expectBanks=g4?XELP::G4Caps::l3Banks:expectedBanks;
  auto program=(unsigned char *)mmap(nullptr,4096,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANON,-1,0);
  assert(program!=MAP_FAILED);memset(program,0xcc,4096);
  const unsigned char prefix[]={0x41,0x57,0x49,0x89,0xff}; // save R15, destination from RDI
@@ -45,10 +55,24 @@ void check(unsigned id,unsigned rev,unsigned dss,unsigned banks,unsigned media,u
   memset(state,0xa5,sizeof(state));
   reinterpret_cast<void(*)(void*,unsigned,unsigned)>(program)(state,slice,ss);
   unsigned result;memcpy(&result,state+0x1164,4);
-  assert(result==((slice==1 && ss==2*expectedDSS)?expectedBanks:0xa5a5a5a5U));
+  assert(result==((slice==1 && ss==expectSS)?expectBanks:0xa5a5a5a5U));
   for(unsigned i=0;i<sizeof(state);++i)if(i<0x1164 || i>=0x1168)assert(state[i]==0xa5);
  }
  munmap(program,4096);
+}
+void checkFailedReadout() {
+ auto xeProfile=XELP::identify(0x9A788086,3);
+ bool display12SmallGTDetected=false;
+ XELP::SmallGTResources display12SmallGT{};
+ bool tglGT2Detected=true;
+ XELP::GTResources tglGT2Resources{};
+ bool adlnDetected=false;
+ unsigned adlnNativeSubslices=0,adlnL3Banks=0;
+ BODY
+ assert(xeProfile.gt==XELP::GT::TGLG4);
+ assert(tglGT2Resources.nativeSubslices==0 && tglGT2Resources.l3Banks==0);
+ assert(urbReplacement==urbReplaceG4);
+ assert(urbReplaceG4[7]==XELP::G4Caps::nativeSubslices && urbReplaceG4[17]==XELP::G4Caps::l3Banks);
 }
 int main() {
  for(auto status:{AlderLakeN::GTStatus::Complete,AlderLakeN::GTStatus::ProfileMismatch,AlderLakeN::GTStatus::Unavailable,AlderLakeN::GTStatus::ExistingOwner,AlderLakeN::GTStatus::AckTimeout})
@@ -71,7 +95,8 @@ int main() {
  uint32_t captured[]={1,0x1f,0,0x88,0xe00fa};
  assert(XELP::decodeMobileGT(captured,resource) && resource.eus==80 && resource.l3Banks==6);
  for(unsigned i=0;i<5;++i){uint32_t f[]={1,63,0,0,0xe00fa};f[i]=~0U;assert(!XELP::decodeMobileGT(f,resource));}
- puts("PASS all eight TGL GT2 IDs, independent resource populations and native URB stores");
+ checkFailedReadout();
+ puts("PASS TGL GT2 fuse URB stores; 9A78 keeps the PRM 6/6 patch when readout is zero");
 }'''.replace('BODY',body).replace('QUALIFICATION',qualification)
 with tempfile.TemporaryDirectory(prefix='small-gt-urb-') as tmp:
  p=Path(tmp);(p/'test.cpp').write_text(code)
