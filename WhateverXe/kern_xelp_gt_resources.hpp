@@ -118,5 +118,15 @@ inline uint32_t sanitizeUnifiedMemSize(uint32_t requested, uint64_t physicalMemB
     return requested;
 }
 
+// Physical Tiger Lake-U UHD G4 B0 stepping (8086:9A78, rev 0x01) under host
+// execlist submission requires the TGL B0 / Gen12 RCS silicon workarounds
+// (Vol14 UP3/UP4 p43 colored GSYNC disable, equal-tail ForceRestore,
+// Wa_18022495364 INDIRECT_CTX cache invalidation, full-slice RPCS, and Vol14
+// outer completion constant-cache flush). Never match spoofed/overridden IDs
+// or non-B0 steppings here.
+inline bool isTGLG4B0Silicon(uint32_t identity, uint8_t revision, bool overridden) {
+    return identity == 0x9A788086U && revision == 1 && !overridden;
+}
+
 }
 #endif

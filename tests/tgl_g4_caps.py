@@ -28,6 +28,8 @@ assert "TGLG4FreqCapsReady" in SOURCE
 assert "tglGT2Detected && !g4URB" in SOURCE
 assert "g4URB ? urbReplaceG4" in SOURCE
 assert "XELP::decodeRPCaps(io.read(0x145998), tglG4RPCaps)" in SOURCE
+assert "XELP::isTGLG4B0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden())" in SOURCE
+assert "TGLG4B0WorkaroundsReady" in SOURCE
 for token in ("eus = 48", "dss = 3", "nativeSubslices = 6", "l3Banks = 6",
               "urbKiB = 384", "l3CacheKiB = 2880",
               "platformID = 0x9A780000", "donorPlatformID = 0x9A490000"):
@@ -37,6 +39,10 @@ if len(sys.argv) > 1:
     donor = Path(sys.argv[1]).read_bytes()
     assert donor[0x2A752:0x2A75C] == bytes([0xC7,0x83,0x60,0x11,0x00,0x00,0x00,0x0F,0x00,0x00])
     assert donor[0x286DE:0x286E8] == bytes([0x48,0xB8,0xE8,0x03,0x00,0x00,0xC2,0x01,0x00,0x00])
+    assert donor[0x3A7B6:0x3A7D0] == bytes([0x41,0x80,0xBD,0xC9,0,0,0,0,0x74,0x10,0x41,0xC6,0x85,0xC9,0,0,0,0,0x89,0xC8,0x83,0xC8,0x04,0x89,0x45,0xC0])
+    assert donor[0x7C313:0x7C31E] == bytes([0x41,0xC7,0x87,0x0C,0x11,0,0,0,0,0,0x80])
+    assert donor[0x84EA4:0x84EAE] == bytes([0x48,0xB8,0x04,0x00,0x00,0x7A,0x98,0x44,0x10,0x01])
+    assert donor[0x84F95:0x84F9F] == bytes([0x48,0xB8,0x04,0x00,0x00,0x7A,0x18,0x05,0x00,0x01])
 
 code = r"""
 #include "kern_xelp_platform.hpp"
@@ -127,6 +133,13 @@ int main() {
  memcpy(page, umProg, sizeof(umProg));
  const uint64_t umRes = reinterpret_cast<uint64_t (*)()>(page)();
  assert(umRes == 0x00000000C0000000ULL && (umRes >> 20) == 3072ULL);
+
+ // Physical TGL-U UHD G4 B0 stepping (8086:9A78, rev 1, non-overridden) only.
+ assert(XELP::isTGLG4B0Silicon(0x9A788086u, 1, false));
+ assert(!XELP::isTGLG4B0Silicon(0x9A788086u, 1, true));
+ assert(!XELP::isTGLG4B0Silicon(0x9A788086u, 0, false));
+ assert(!XELP::isTGLG4B0Silicon(0x9A788086u, 3, false));
+ assert(!XELP::isTGLG4B0Silicon(0x9A498086u, 1, false));
 
  munmap(page, 4096);
  return 0;

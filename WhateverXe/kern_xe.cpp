@@ -12915,25 +12915,30 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// notification selection, packet lengths and the preceding CS stall.
 			const bool tahoeTrialScope=!adlnDetected && checkKernelArgument("-disablegfxfirmware") &&
 				(XELP::kernelOS(version)==XELP::OS::Tahoe);
+			const bool tglG4B0Workarounds=!adlnDetected && checkKernelArgument("-disablegfxfirmware") &&
+				(XELP::kernelOS(version)==XELP::OS::Sequoia || XELP::kernelOS(version)==XELP::OS::Tahoe) &&
+				XELP::isTGLG4B0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden());
 			const bool completionCacheRequested=tahoeTrialScope && !(tglTahoeDisabledTrials&1);
-			const bool contextCacheRequested=tahoeTrialScope && !(tglTahoeDisabledTrials&2);
+			const bool completionCacheActive=completionCacheRequested || tglG4B0Workarounds;
+			const bool contextCacheRequested=(tahoeTrialScope && !(tglTahoeDisabledTrials&2)) || tglG4B0Workarounds;
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLTahoeDisabledTrials",tglTahoeDisabledTrials,32);
 			// Preserve native submission; use its one-shot force-restore flag only
 			// for a witnessed equal-tail resubmission of the active first item.
 			const uint8_t sameTailFlag[] {0x41,0x80,0xBD,0xC9,0,0,0,0,0x74,0x10,0x41,0xC6,0x85,0xC9,0,0,0,0,0x89,0xC8,0x83,0xC8,0x04,0x89,0x45,0xC0};
-			tglSameTailEnabled=tahoeTrialScope && hostOK && size>0x7C5D7 &&
+			tglSameTailEnabled=(tahoeTrialScope || tglG4B0Workarounds) && hostOK && size>0x7C5D7 &&
 				patcher.solveSymbol<mach_vm_address_t>(index,"__ZN17IGHardwareContext14updateRingTailEj",address,size)==address+0x7C5B6 &&
 				!memcmp(reinterpret_cast<void *>(address+0x3A7B6),sameTailFlag,sizeof(sameTailFlag));
 			patcher.clearError();
-			tglSameTailRestoreEnabled=tglSameTailEnabled && !(tglTahoeDisabledTrials&4);
+			tglSameTailRestoreEnabled=tglSameTailEnabled && (!(tglTahoeDisabledTrials&4) || tglG4B0Workarounds);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLSameTailRestoreReady",tglSameTailRestoreEnabled);
 			// The public TGL register definition identifies colored GSYNC at
-			// B0A0[2]. Restrict this repair trial to the physical TGL B0 target,
-			// exact Tahoe kernel/donor and the qualified strong-UC mapping.
+			// B0A0[2]. Restrict this repair to physical TGL B0 targets (9A49/9A78
+			// rev 1) with the qualified strong-UC mapping.
 			const bool gsyncQualified=tglSameTailEnabled && tglMMIOUCReady &&
-				xeProfile.identity==0x9A498086 && xeProfile.revision==1 && !xeProfile.overridden();
+				(xeProfile.identity==0x9A498086 || xeProfile.identity==0x9A788086) &&
+				xeProfile.revision==1 && !xeProfile.overridden();
 			tglGSYNCObserveReady=gsyncQualified;
-			tglGSYNCReady=gsyncQualified && !(tglTahoeDisabledTrials&8);
+			tglGSYNCReady=gsyncQualified && (!(tglTahoeDisabledTrials&8) || tglG4B0Workarounds);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLGSYNCDisableReady",tglGSYNCReady);
 			if(tglGSYNCObserveReady)if(auto live=OSSerializer::forTarget(nullptr,tglGSYNCSerialize)) {
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLGSYNCLive",live);live->release();
@@ -12941,8 +12946,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			if(tglSameTailEnabled)if(auto live=OSSerializer::forTarget(nullptr,tglSameTailSerialize)) {
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLSameTailLive",live);live->release();
 			}
-			bool completionCacheOK=!completionCacheRequested;
-			if(completionCacheRequested) {
+			bool completionCacheOK=!completionCacheActive;
+			if(completionCacheActive) {
 				const uint32_t completionCacheSites[] {0x84EA4,0x84F95};
 				const uint8_t completionCacheFind[][10] {
 					{0x48,0xB8,0x04,0x00,0x00,0x7A,0x98,0x44,0x10,0x01},
@@ -12963,8 +12968,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				}
 				patcher.clearError();
 			}
-			IORegistryEntry::getRegistryRoot()->setProperty("TGLCompletionConstAlternativeRequested",completionCacheRequested);
-			IORegistryEntry::getRegistryRoot()->setProperty("TGLCompletionConstAlternativeReady",completionCacheRequested && completionCacheOK);
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLCompletionConstAlternativeRequested",completionCacheActive);
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLCompletionConstAlternativeReady",completionCacheActive && completionCacheOK);
 			const char *cpsRestore="__ZN17IGHardwareContext20restoreFromSafeImageEv";
 			const uint8_t cpsRestoreHead[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50};
 			const uint8_t cpsRestoreCall[] {0x4c,0x89,0xef,0xe8,0x61,0x2,0x0,0x0};
@@ -13010,7 +13015,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// The native RCS constructor initializes RPCS with ENABLE alone.
 			// Request the one TGL slice explicitly, as intel_sseu_make_rpcs does.
 			// Preserve the instruction and native ownership/lifetime of the image.
-			tglRPCSPowerReady=gsyncQualified && !(tglTahoeDisabledTrials&16) && contextCacheOK && cpsOK && hostOK && size>0x7C331 &&
+			tglRPCSPowerReady=gsyncQualified && (!(tglTahoeDisabledTrials&16) || tglG4B0Workarounds) && contextCacheOK && cpsOK && hostOK && size>0x7C331 &&
 				patcher.solveSymbol<mach_vm_address_t>(index,"__ZN17IGHardwareContext15initWithOptionsEP11IGAccelTaskRK23IGHardwareContextParamsh",address,size)==address+0x7B9D4 &&
 				!memcmp(reinterpret_cast<void *>(address+0x7C313),TGLRPCS::Find,sizeof(TGLRPCS::Find));
 			patcher.clearError();
@@ -13025,6 +13030,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			if(tglRPCSPowerReady)if(auto live=OSSerializer::forTarget(nullptr,tglRPCSPowerSerialize)) {
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLRPCSPowerLive",live);live->release();
 			}
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLG4B0WorkaroundsReady",
+				tglG4B0Workarounds && completionCacheOK && contextCacheOK && tglSameTailRestoreEnabled && tglGSYNCReady && tglRPCSPowerReady);
             if(adlnDetected && checkKernelArgument("-wex-adln-golden-source")) {
              adlnOwnedGoldenEnabled=cpsOK && !checkKernelArgument("-wex-adln-kernel-ctx") && !checkKernelArgument("-wex-adln-golden-raw");
              IORegistryEntry::getRegistryRoot()->setProperty("N97OwnedGoldenReady",adlnOwnedGoldenEnabled);
