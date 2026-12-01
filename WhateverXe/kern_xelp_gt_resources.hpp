@@ -96,5 +96,27 @@ inline bool decodeMobileGT(const uint32_t *fuses, GTResources &out) {
     return true;
 }
 
+// Sanitize optional framebuffer-unifiedmem (bytes) to a safe uint32_t working-set budget.
+// Bounds: [512 MiB, min(3584 MiB, physicalRAM / 2)], 1 MiB aligned. Returns fallback if invalid/zero.
+inline uint32_t sanitizeUnifiedMemSize(uint32_t requested, uint64_t physicalMemBytes, uint32_t fallback) {
+    constexpr uint32_t kMin = 0x20000000U; // 512 MiB
+    constexpr uint32_t kMax = 0xE0000000U; // 3584 MiB (< 4 GiB uint32_t safe)
+    if (!requested || (requested & 0xFFFFFU) != 0)
+        return fallback;
+    uint32_t cap = kMax;
+    if (physicalMemBytes >= (static_cast<uint64_t>(kMin) * 2ULL)) {
+        const uint64_t halfRam = (physicalMemBytes / 2ULL) & ~0xFFFFFULL;
+        if (halfRam < cap)
+            cap = static_cast<uint32_t>(halfRam);
+    } else if (physicalMemBytes > 0) {
+        return fallback;
+    }
+    if (requested < kMin)
+        return kMin;
+    if (requested > cap)
+        return cap;
+    return requested;
+}
+
 }
 #endif

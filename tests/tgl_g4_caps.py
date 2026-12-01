@@ -107,6 +107,27 @@ int main() {
  assert(maxF == 1250u && minF == 100u);
  for (unsigned i = 0; i < sizeof(state); ++i)
   if (i < 0x1150 || i >= 0x1158) assert(state[i] == 0xA5);
+
+ // Sanitize optional framebuffer-unifiedmem working-set budget.
+ constexpr uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+ assert(XELP::sanitizeUnifiedMemSize(0, 16 * GiB, 0) == 0);
+ assert(XELP::sanitizeUnifiedMemSize(0x60000001u, 16 * GiB, 0) == 0); // unaligned
+ assert(XELP::sanitizeUnifiedMemSize(0x10000000u, 16 * GiB, 0) == 0x20000000u); // clamped to 512 MiB
+ assert(XELP::sanitizeUnifiedMemSize(0xC0000000u, 16 * GiB, 0) == 0xC0000000u); // 3072 MiB on 16 GiB RAM
+ assert(XELP::sanitizeUnifiedMemSize(0xF0000000u, 16 * GiB, 0) == 0xE0000000u); // clamped to 3584 MiB
+ assert(XELP::sanitizeUnifiedMemSize(0xC0000000u,  4 * GiB, 0) == 0x80000000u); // clamped to RAM/2 (2048 MiB)
+ assert(XELP::sanitizeUnifiedMemSize(0xC0000000u, 512ULL * 1024ULL * 1024ULL, 0) == 0); // < 1 GiB RAM -> fallback
+
+ // CPU-execute getUnifiedMemorySize() 0x4315A replacement (movl $0xC0000000, %eax; 6x nop; ret).
+ uint8_t umProg[] = {
+  0xB8, 0x00, 0x00, 0x00, 0xC0,
+  0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+  0xC3
+ };
+ memcpy(page, umProg, sizeof(umProg));
+ const uint64_t umRes = reinterpret_cast<uint64_t (*)()>(page)();
+ assert(umRes == 0x00000000C0000000ULL && (umRes >> 20) == 3072ULL);
+
  munmap(page, 4096);
  return 0;
 }
@@ -118,4 +139,8 @@ with tempfile.TemporaryDirectory(prefix="tgl-g4-caps-") as tmp:
     subprocess.run(["clang++", "-arch", "x86_64", "-std=c++17", "-O1", "-fsanitize=address,undefined",
                     "-I" + str(ROOT / "WhateverXe"), str(path), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
-print("PASS G4 caps (48 EU / 3 DSS / 6 banks / 2880 KiB L3 / RP freq caps) and platform 9A490000")
+if len(sys.argv) > 2:
+    fb = Path(sys.argv[2]).read_bytes()
+    um_orig = bytes([0x48, 0x69, 0xC0, 0xC0, 0x01, 0x00, 0x00, 0x8B, 0x44, 0x01, 0x1C])
+    assert fb[0x4315A:0x4315A + len(um_orig)] == um_orig, "TGLFramebuffer 0x4315A getUnifiedMemorySize mismatch"
+print("PASS G4 caps (48 EU / 3 DSS / 6 banks / 2880 KiB L3 / RP freq caps / unifiedmem) and platform 9A490000")

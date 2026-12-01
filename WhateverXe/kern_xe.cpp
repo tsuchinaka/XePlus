@@ -4611,6 +4611,18 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
                         physicalGPU->setProperty("WEXG4FreqCaps", freqCaps, sizeof(freqCaps));
                     }
                 }
+                if (auto *umProp = OSDynamicCast(OSData, physicalGPU->getProperty("framebuffer-unifiedmem"))) {
+                    if (umProp->getLength() == sizeof(uint32_t)) {
+                        uint32_t requested = 0;
+                        memcpy(&requested, umProp->getBytesNoCopy(), sizeof(requested));
+                        uint64_t physRam = 0;
+                        if (auto *maxMem = reinterpret_cast<const uint64_t *>(
+                                patcher.solveSymbol(KernelPatcher::KernelID, "_max_mem")))
+                            physRam = *maxMem;
+                        patcher.clearError();
+                        tglUnifiedMemBytes = XELP::sanitizeUnifiedMemSize(requested, physRam, 0);
+                    }
+                }
             }
             if(display12SmallGTDetected)physicalGPU->setProperty(adlsDisplaySelected?"ADLSGTQualified":"XELPSmallGTQualified",display12SmallGTReady);
             if(display12SmallGTDetected)physicalGPU->setProperty(adlsDisplaySelected?"ADLSGTBoot":"XELPSmallGTBoot",&gt,sizeof(gt));
@@ -13677,6 +13689,32 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 			tglConnectionLock = IOSimpleLockAlloc();
 
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLPlatformNVRAMABIReady", tglPlatformNVRAMReady);
+			if (tglUnifiedMemBytes) {
+				const auto umFn = patcher.solveSymbol<mach_vm_address_t>(
+					index, "__ZN31AppleIntelFramebufferController20getUnifiedMemorySizeEv", address, size);
+				patcher.clearError();
+				static constexpr uint8_t umOrig[11] = {
+					0x48, 0x69, 0xC0, 0xC0, 0x01, 0x00, 0x00,
+					0x8B, 0x44, 0x01, 0x1C
+				};
+				const size_t umPatchOff = 0x4315A;
+				bool umReady = false;
+				if (umFn == address + 0x430FC && size > umPatchOff + sizeof(umOrig) &&
+					!memcmp(reinterpret_cast<const void *>(address + umPatchOff), umOrig, sizeof(umOrig))) {
+					uint8_t umPatch[11] = {
+						0xB8, 0, 0, 0, 0,
+						0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+					};
+					memcpy(umPatch + 1, &tglUnifiedMemBytes, sizeof(tglUnifiedMemBytes));
+					patcher.routeBlock(address + umPatchOff, umPatch, sizeof(umPatch));
+					umReady = patcher.getError() == KernelPatcher::Error::NoError &&
+						!memcmp(reinterpret_cast<const void *>(address + umPatchOff), umPatch, sizeof(umPatch));
+					patcher.clearError();
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLUnifiedMemReady", umReady);
+				if (umReady)
+					IORegistryEntry::getRegistryRoot()->setProperty("WEXUnifiedMemMB", tglUnifiedMemBytes >> 20, 32);
+			}
 			if (tglHDMIB) {
 				// r319: the donor's combo PLL tables still contain ICL MMIO
 				// addresses. TGL moved DPLL0/1 CFGCR0/1 (Linux v6.12 i915_reg.h).

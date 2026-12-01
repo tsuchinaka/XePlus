@@ -826,6 +826,7 @@ private:
 	static bool tglDekelAccess(void *port, uint32_t index, bool write, uint32_t &value);
 	bool tglPlatformNVRAMReady {false};
 	bool tglFramebufferInitReady {false};
+	uint32_t tglUnifiedMemBytes {0};
  // The donor layer owns its hooks once, before the hardware backend runs.
  bool framebufferDonorAttempted {},framebufferDonorCommonReady {},framebufferBackendInstalled {};
  mach_vm_address_t orgFramebufferStart {},orgFramebufferInit {},orgFramebufferComputeLanes {},framebufferLaneCaller {};
