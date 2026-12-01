@@ -2,8 +2,52 @@
 
 [日本語](README_ja.md)
 
+> [!WARNING]
+> **Fork scope notice:** This fork ([`tsuchinaka/WhateverXe`](https://github.com/tsuchinaka/WhateverXe), based on upstream [`b00t0x/WhateverXe`](https://github.com/b00t0x/WhateverXe) `0.8.7`) and all of its fork-specific additions have **only been tested on an Intel Tiger Lake-U UHD Graphics G4 (`8086:9A78`, rev `0x01` B0 stepping, Core i3-1115G4) in an HP 240 G8** running macOS 15.8.3 Sequoia. Other laptops, iGPU SKUs, steppings, and macOS versions have not been tested on this fork — use upstream [`b00t0x/WhateverXe`](https://github.com/b00t0x/WhateverXe) if you are on different hardware.
+
 WhateverXe is a Lilu plugin, derived from WhateverGreen, that adapts Apple graphics drivers for selected Intel Xe-LP integrated GPUs.
-Use the latest releases of [WhateverXe](https://github.com/b00t0x/WhateverXe/releases) and [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases) together. See [CHANGELOG](CHANGELOG.md) for release notes.
+Use matching builds of [WhateverXe](https://github.com/tsuchinaka/WhateverXe) and [WhateverXe Graphics](https://github.com/tsuchinaka/WhateverXe-Graphics) (upstream releases: [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe/releases), [b00t0x/WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases)). See [CHANGELOG](CHANGELOG.md) for upstream release notes.
+
+## Fork changes & findings (HP 240 G8 — Tiger Lake UHD Graphics G4 `8086:9A78` rev `0x01`)
+
+All additions below sit on top of upstream `0.8.7` (`9092eb4`) and are strictly guarded so non-G4 / non-B0 targets keep upstream behavior intact:
+
+1. **UHD G4 (`8086:9A78`) hardware resource caps (`TGLURBBankTopologyReady`, `TGLG4L3CacheSizeReady`, `TGLG4FreqCapsReady`):**
+   - Applies the 6-bank URB (`384 KiB` / 6 native subslices) layout for G4 even if fuse readout returns zero.
+   - Patches `initHardwareCaps()` (`0x2A752`) to publish **`2880 KiB`** L3 cache (`6 × 480 KiB`) instead of the donor's hardcoded 8-bank `3840 KiB`.
+   - Reads hardware `GEN6_RP_STATE_CAP` (`0x145998`) at boot and patches `getGPUInfo()` (`0x286DE`) to publish real RPn/RP0 frequency limits (**`100–1250 MHz`** on this chip instead of `450–1000 MHz`), exporting `WEXG4CompilerCaps` and `WEXG4FreqCaps`.
+   - Keeps the framebuffer `AAPL,ig-platform-id` at **`0x9A490000`** (do not switch to `0x9A780000`, which has no validated donor framebuffer table).
+
+2. **Opt-in Tiger Lake-U / UHD G4 power profile (`-wex-pmg4`):**
+   - Clean-room implementation inspired by `#227` (XE-PM), tuned for a 15 W shared CPU+iGPU TDP package.
+   - Validates `*_xcpm_cstate_table` against `CPUID.05h.EDX`: enables C6/C8/C10 (mobile thresholds) and disables unsupported C3 (`0x10`) / C7s (`0x33`).
+   - Transitions driverless Tiger Lake auxiliary PCI functions (`0x9A03` TCPU/DPTF, `0x9A11` GNA0, etc., verified unbound via `getClient() == nullptr && !isOpen()`) to `D3hot` to unblock deeper package C-states.
+   - Leaves EPP at stock (`-1`) and Energy-Efficient Turbo untouched by default so CPU turbo does not starve the iGPU, while exposing live controls via `sysctl debug.xepm.{hwp,epp,cst_on,cst_off,d3,route}` and `WEXPowerProfile` in IORegistry.
+
+3. **Opt-in `framebuffer-unifiedmem` Metal working-set override (`TGLUnifiedMemReady`, `WEXUnifiedMemMB`):**
+   - Reads optional `framebuffer-unifiedmem` (`Data`, little-endian uint32 bytes) on `IGPU` under `DeviceProperties > Add` (e.g., `000000c0` = `3072 MiB` on 16 GB RAM), sanitized to `[512 MiB, min(3584 MiB, RAM / 2)]` at 1 MiB alignment.
+   - Patches `AppleIntelFramebufferController::getUnifiedMemorySize()` (`0x4315A`) so `"VRAM,totalMB"` and Metal's `MTLDevice.recommendedMaxWorkingSetSize` report the configured working-set budget while `maxBufferLength` stays at `2048 MB`.
+
+4. **Tiger Lake-U B0 stepping (`8086:9A78`, rev `0x01`) RCS stability workarounds (`TGLG4B0WorkaroundsReady`):**
+   - Enables the 5 byte-qualified Gen12 / TGL-B0 workarounds already present in `WhateverXe` exclusively for physical `8086:9A78` rev `0x01` under `-disablegfxfirmware` on Sequoia and Tahoe (while keeping `tglTahoeDisabledTrials = 31` untouched for all other GPUs):
+     - `TGLGSYNCDisable` (`SCRATCH_LNCF2[2]` = `0xB0A0[2]`, Intel TGL PRM Vol. 14 UP3/UP4 p. 43: B0 multicontext-preemption hang).
+     - `TGLSameTailRestore` (`context+0xC9`: forces `ForceRestore` on equal-TAIL active-item resubmission).
+     - `TGLContextCacheIndirect` (`Wa_18022495364`: `INDIRECT_CTX` instruction/state cache invalidation at `0x20D8`).
+     - `TGLRPCSFullSlice` (`0x7C313` → `0x80041000`: `ENABLE | S_CNT_ENABLE | 1 slice` instead of `0x80000000`).
+     - `TGLCompletionConstAlternative` (`0x84EA4` / `0x84F95`: Vol. 14 constant-cache flush on outer RCS completion stamp).
+   - Fixed a reproducible 11× `.gpuRestart` storm (`Signature 801`, `HEAD == TAIL`, `MI_MODE = 0`, `INSTDONE = 0xffdffffe`, `RCS_RESET_CTRL = 1`) and `WindowServer` watchdog freeze triggered by `Icon Composer`.
+
+### Live findings on HP 240 G8 (`i3-1115G4`, `8086:9A78` rev `0x01`, 16 GB DDR4-2667, macOS 15.8.3)
+
+| Area | Measured result |
+| --- | --- |
+| Display | Internal 1366×768 @ 60 Hz 30-bit eDP online with `AAPL,ig-platform-id = 0x9A490000` and `-wex-tgl-edp-keep` |
+| Metal compute & 3D | `48 EU / 336 threads / 6 L3 banks` reach `libigc-tgl` natively; 1080p 25-tap shader **234.3 FPS** at 950 MHz sustained; FP32 FMA **537.1 GFLOPS** (84.8% theoretical 48-EU peak); 21.72 GB/s private buffer bandwidth; 120 dual-queue concurrent CBs in **20.3 ms** (`0` `.gpuRestart`) |
+| Metal working set | `recommendedMaxWorkingSetSize = 3072 MB` (`framebuffer-unifiedmem = 000000c0`), `maxBufferLength = 2048 MB`, `gartSizeBytes = 7.0 GB` |
+| TGL-B0 stability telemetry | `TGLGSYNCLive`: `0xB0A0` `0x0 → 0x4` (`guardFails = 0` over 53,619 submits); `TGLSameTailLive`: `3,319 / 3,319` equal-TAIL restores forced (`rejected = 0`); `TGLRPCSPowerLive`: `61 / 61` at `0x80041000`; `0` `.gpuRestart` under `Icon Composer` |
+| VideoToolbox HW (`0.8.7` + `0.4.6`) | H.264 1080p HW encode **47.8 FPS** (LowLat I/P) / **57.0 FPS** (frame reordering); H.264 1080p HW decode **308–667 FPS**; HEVC HW decode `True` |
+| Power (`-wex-pmg4`) | GT RC6 ~94.3% idle; Core C3 `0.00%`, Core C7 ~12–13.5%, `9A03`/`9A11` in `D3hot`, ~6.97 W package idle; `debug.xepm.hwp = 1`, `route = 1` (`+0x1140`) |
+| Confirmed non-bugs / out of scope | Stage thread caps `546 / 336 / 546 / 336` are Gen12 LP hardware limits; `"Intel(R) TGL Unknown"` in Metal is cosmetic; GuC stays disabled (`-disablegfxfirmware`); dotted cursor (`#256`) is untouched |
 
 ## Compatibility
 
