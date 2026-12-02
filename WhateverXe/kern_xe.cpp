@@ -12917,7 +12917,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				(XELP::kernelOS(version)==XELP::OS::Tahoe);
 			const bool tglG4B0Workarounds=!adlnDetected && checkKernelArgument("-disablegfxfirmware") &&
 				(XELP::kernelOS(version)==XELP::OS::Sequoia || XELP::kernelOS(version)==XELP::OS::Tahoe) &&
-				XELP::isTGLG4B0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden());
+				XELP::isTGLB0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden());
 			const bool completionCacheRequested=tahoeTrialScope && !(tglTahoeDisabledTrials&1);
 			const bool completionCacheActive=completionCacheRequested || tglG4B0Workarounds;
 			const bool contextCacheRequested=(tahoeTrialScope && !(tglTahoeDisabledTrials&2)) || tglG4B0Workarounds;
@@ -17267,10 +17267,17 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
     const auto ack=*reinterpret_cast<volatile uint32_t *>(base+0xD84);
     auto read=[&](uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(base+reg);};
     auto write=[&](uint32_t reg,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+reg)=v;};
-    // Initialize before the first native request, within serialized startup.
+    // Initialize before the first native request at boot and once after any
+    // wake/GT reset that increments the RCS CSB reset generation (issue #267).
     // Later brackets only verify retention; never change a live GSYNC domain.
-    const bool initialize=tglGSYNCReady && n==0 && tglHost.startingOwner==renderWakeOwner;
+    static uint64_t tglGSYNCAppliedReset {UINT64_MAX};
+    const uint64_t rcsResetGen = tglCSBEngines[0].resets;
+    const bool initialize = TGLGSYNC::needsInitialize(
+        tglGSYNCReady, n, tglHost.startingOwner == renderWakeOwner,
+        rcsResetGen, tglGSYNCAppliedReset);
     const auto r=TGLGSYNC::apply(true,ack!=UINT32_MAX && (ack&2),initialize,read,write);
+    if(r.status==TGLGSYNC::AlreadyDisabled || r.status==TGLGSYNC::Applied)
+     tglGSYNCAppliedReset=rcsResetGen;
     const auto ordinal=__atomic_fetch_add(tglGSYNCState+1,1ULL,__ATOMIC_RELAXED);
     if(r.wrote)__atomic_fetch_add(tglGSYNCState+2,1ULL,__ATOMIC_RELAXED);
     if(r.status==TGLGSYNC::AlreadyDisabled)__atomic_fetch_add(tglGSYNCState+3,1ULL,__ATOMIC_RELAXED);

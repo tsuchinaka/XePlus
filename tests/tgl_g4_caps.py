@@ -28,8 +28,9 @@ assert "TGLG4FreqCapsReady" in SOURCE
 assert "tglGT2Detected && !g4URB" in SOURCE
 assert "g4URB ? urbReplaceG4" in SOURCE
 assert "XELP::decodeRPCaps(io.read(0x145998), tglG4RPCaps)" in SOURCE
-assert "XELP::isTGLG4B0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden())" in SOURCE
+assert "XELP::isTGLB0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden())" in SOURCE
 assert "TGLG4B0WorkaroundsReady" in SOURCE
+assert "TGLGSYNC::needsInitialize(" in SOURCE
 for token in ("eus = 48", "dss = 3", "nativeSubslices = 6", "l3Banks = 6",
               "urbKiB = 384", "l3CacheKiB = 2880",
               "platformID = 0x9A780000", "donorPlatformID = 0x9A490000"):
@@ -134,12 +135,17 @@ int main() {
  const uint64_t umRes = reinterpret_cast<uint64_t (*)()>(page)();
  assert(umRes == 0x00000000C0000000ULL && (umRes >> 20) == 3072ULL);
 
- // Physical TGL-U UHD G4 B0 stepping (8086:9A78, rev 1, non-overridden) only.
+ // Physical TGL-U B0 stepping (8086:9A78 G4 and 8086:9A49 GT2, rev 1, non-overridden).
  assert(XELP::isTGLG4B0Silicon(0x9A788086u, 1, false));
  assert(!XELP::isTGLG4B0Silicon(0x9A788086u, 1, true));
  assert(!XELP::isTGLG4B0Silicon(0x9A788086u, 0, false));
  assert(!XELP::isTGLG4B0Silicon(0x9A788086u, 3, false));
  assert(!XELP::isTGLG4B0Silicon(0x9A498086u, 1, false));
+ assert(XELP::isTGLB0Silicon(0x9A788086u, 1, false));
+ assert(XELP::isTGLB0Silicon(0x9A498086u, 1, false));
+ assert(!XELP::isTGLB0Silicon(0x9A498086u, 1, true));
+ assert(!XELP::isTGLB0Silicon(0x9A498086u, 0, false));
+ assert(!XELP::isTGLB0Silicon(0x46A38086u, 1, false));
 
  munmap(page, 4096);
  return 0;

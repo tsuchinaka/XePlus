@@ -40,4 +40,10 @@ int main() {
  auto late=apply(true,true,false,[](uint32_t){return 2U;},
   [](uint32_t,uint32_t){assert(false);});
  assert(late.status==WriteInhibited && late.before==2 && !late.wrote);
+ // Re-initialize only on startup or after a new wake/GT-reset generation.
+ assert(needsInitialize(true, 0, true, 1, UINT64_MAX));
+ assert(!needsInitialize(true, 1, false, 1, 1));
+ assert(needsInitialize(true, 500, false, 2, 1));   // wake/reset bumped generation 1 -> 2
+ assert(!needsInitialize(true, 501, false, 2, 2));  // re-applied on gen 2, inhibited again
+ assert(!needsInitialize(false, 0, true, 1, UINT64_MAX));
 }
