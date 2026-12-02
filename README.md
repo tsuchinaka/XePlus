@@ -1,12 +1,16 @@
-# WhateverXe
+# XePlus
+
+*Fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`) stability, power tuning, and Metal 14 / Vulkan compatibility.*
 
 [日本語](README_ja.md)
 
 > [!WARNING]
-> **Fork scope notice:** This fork ([`tsuchinaka/WhateverXe`](https://github.com/tsuchinaka/WhateverXe), based on upstream [`b00t0x/WhateverXe`](https://github.com/b00t0x/WhateverXe) `0.8.7`) and all of its fork-specific additions have **only been tested on an Intel Tiger Lake-U UHD Graphics G4 (`8086:9A78`, rev `0x01` B0 stepping, Core i3-1115G4) in an HP 240 G8** running macOS 15.8.3 Sequoia. Other laptops, iGPU SKUs, steppings, and macOS versions have not been tested on this fork — use upstream [`b00t0x/WhateverXe`](https://github.com/b00t0x/WhateverXe) if you are on different hardware.
+> **Fork scope notice:** **XePlus** ([`tsuchinaka/XePlus`](https://github.com/tsuchinaka/XePlus), based on upstream [`b00t0x/WhateverXe`](https://github.com/b00t0x/WhateverXe) `0.8.7`) and all of its fork-specific additions have **only been tested on an Intel Tiger Lake-U UHD Graphics G4 (`8086:9A78`, rev `0x01` B0 stepping, Core i3-1115G4) in an HP 240 G8** running macOS 15.8.3 Sequoia. Other laptops, iGPU SKUs, steppings, and macOS versions have not been tested on this fork — use upstream [`b00t0x/WhateverXe`](https://github.com/b00t0x/WhateverXe) if you are on different hardware.
+>
+> *Note: The compiled kext retains the `WhateverXe.kext` bundle name and `org.b00t0x.WhateverXe` identifier for drop-in compatibility with OpenCore, AuxKC, and `WhateverXe-Graphics`.*
 
 WhateverXe is a Lilu plugin, derived from WhateverGreen, that adapts Apple graphics drivers for selected Intel Xe-LP integrated GPUs.
-Use matching builds of [WhateverXe](https://github.com/tsuchinaka/WhateverXe) and [WhateverXe Graphics](https://github.com/tsuchinaka/WhateverXe-Graphics) (upstream releases: [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe/releases), [b00t0x/WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases)). See [CHANGELOG](CHANGELOG.md) for upstream release notes.
+Use matching builds of [XePlus](https://github.com/tsuchinaka/XePlus) and [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (upstream releases: [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe/releases), [b00t0x/WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases)). See [CHANGELOG](CHANGELOG.md) for upstream release notes.
 
 ## Fork changes & findings (HP 240 G8 — Tiger Lake UHD Graphics G4 `8086:9A78` rev `0x01`)
 
@@ -38,7 +42,7 @@ All additions below sit on top of upstream `0.8.7` (`9092eb4`) and are strictly 
    - Fixed a reproducible 11× `.gpuRestart` storm (`Signature 801`, `HEAD == TAIL`, `MI_MODE = 0`, `INSTDONE = 0xffdffffe`, `RCS_RESET_CTRL = 1`) and `WindowServer` watchdog freeze triggered by `Icon Composer`, as well as login / post-wake hangs tracked in `#267`.
 
 5. **Safari `WebKit.GPU` Metal driver sandbox policy fix (`#277`):**
-   - Adds `"CS"` (from `WhateverXe-Graphics 0.4.6`) and `"impostor_orig.dylib"` (re-export target for the optional Metal 14+ / Vulkan compatibility shim in [`tsuchinaka/WhateverXe-Graphics`](https://github.com/tsuchinaka/WhateverXe-Graphics)) to `XeDataPolicy::clientForFile` for `AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/`.
+   - Adds `"CS"` (from `WhateverXe-Graphics 0.4.6`) and `"impostor_orig.dylib"` (re-export target for the optional Metal 14+ / Vulkan compatibility shim in [`tsuchinaka/XePlus-Graphics`](https://github.com/tsuchinaka/XePlus-Graphics)) to `XeDataPolicy::clientForFile` for `AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/`.
 
 ### Live findings on HP 240 G8 (`i3-1115G4`, `8086:9A78` rev `0x01`, 16 GB DDR4-2667, macOS 15.8.3)
 
