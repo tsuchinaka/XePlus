@@ -124,6 +124,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
+#include "kern_xepm.hpp"
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_cpu.hpp>
@@ -642,11 +643,82 @@ uintptr_t tglOriginalPMNotify {};
 uint64_t tglHostRPSCalls {}, tglHostRPSAnswered {};
 uint32_t tglHostRPSLast {}, tglHostRPSCap {};
 static uint32_t tglHostRPSEncode(uint32_t requested,uint32_t boost,uint32_t caps) {
- const uint32_t lo=(caps>>16)&255,hi=caps&255;
- if(!lo || lo>hi || hi>85)return 0;
- uint32_t f=requested>boost ? requested:boost;
- if(f<lo)f=lo;if(f>hi)f=hi;
- return (f*3)<<23; // 50 MHz policy units -> 16.67 MHz hardware units
+ return XEPM::applyGpuMinMhzFloor(requested,boost,caps,xePmGpuMinMhz());
+}
+
+// IOAccelFenceMachine missed flush-notify re-check (WhateverXe #130).
+// On ~0.3-1% of PIPE_CONTROL flush-notify interrupts, the CPU reads the old
+// stamp before GPU writes become coherent, skipping signalStampsUpdated() and
+// stalling command-buffer completion until IOAccelFenceMachine's 100 ms timer.
+// Re-triggers the command streamer's own IOInterruptEventSource after 200 us
+// so Apple's IOWorkLoop re-runs handleFlushNotifyInterruptSecondary safely.
+static constexpr unsigned kTglFenceKickMaxCs = 8;
+static mach_vm_address_t tglOrigFlushNotifySecondary {};
+static thread_call_t tglFenceKickCall {};
+static void *tglFenceKickCs[kTglFenceKickMaxCs] {};
+static uint32_t tglFenceKickPendingMask {};
+static uint32_t tglFenceKickActiveMask {};
+static int tglFenceKickArmed {};
+
+static int tglFenceKickSlot(void *cs) {
+ for (unsigned i=0;i<kTglFenceKickMaxCs;++i) {
+  void *cur=__atomic_load_n(&tglFenceKickCs[i],__ATOMIC_ACQUIRE);
+  if (cur==cs) return static_cast<int>(i);
+  if (!cur) {
+   void *expected=nullptr;
+   if (__atomic_compare_exchange_n(&tglFenceKickCs[i],&expected,cs,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+    return static_cast<int>(i);
+   if (expected==cs) return static_cast<int>(i);
+  }
+ }
+ return -1;
+}
+
+static void tglFenceKickWorker(thread_call_param_t,thread_call_param_t) {
+ __atomic_store_n(&tglFenceKickArmed,0,__ATOMIC_RELEASE);
+ uint32_t mask=__atomic_exchange_n(&tglFenceKickPendingMask,0U,__ATOMIC_ACQ_REL);
+ using IntOccurredFn = void (*)(void *,void *,void *,int);
+ while (mask) {
+  const unsigned i=static_cast<unsigned>(__builtin_ctz(mask));
+  mask&=mask-1U;
+  void *cs=__atomic_load_n(&tglFenceKickCs[i],__ATOMIC_ACQUIRE);
+  if (!cs) continue;
+  void *evSrc=*reinterpret_cast<void *const *>(reinterpret_cast<const uint8_t *>(cs)+0x60);
+  if (!evSrc) continue;
+  void *const *vtbl=*reinterpret_cast<void *const *const *>(evSrc);
+  if (!vtbl) continue;
+  auto fn=reinterpret_cast<IntOccurredFn>(vtbl[0x1E0/sizeof(void *)]);
+  if (!fn) continue;
+  __atomic_fetch_or(&tglFenceKickActiveMask,1U<<i,__ATOMIC_ACQ_REL);
+  fn(evSrc,nullptr,nullptr,0);
+ }
+}
+
+static void tglHandleFlushNotifySecondary(void *cs,void *evSrc,int count) {
+ void *accel=cs ? *reinterpret_cast<void *const *>(reinterpret_cast<const uint8_t *>(cs)+0x10) : nullptr;
+ const uint64_t beforeIdx=accel ? *reinterpret_cast<const volatile uint64_t *>(reinterpret_cast<const uint8_t *>(accel)+0x15D8) : 0ULL;
+ FunctionCast(tglHandleFlushNotifySecondary,tglOrigFlushNotifySecondary)(cs,evSrc,count);
+ if (!cs || !accel || !tglFenceKickCall) return;
+ const int slot=tglFenceKickSlot(cs);
+ if (slot<0) return;
+ const uint32_t bit=1U<<static_cast<unsigned>(slot);
+ const uint64_t afterIdx=*reinterpret_cast<const volatile uint64_t *>(reinterpret_cast<const uint8_t *>(accel)+0x15D8);
+ if (afterIdx!=beforeIdx) {
+  __atomic_fetch_and(&tglFenceKickPendingMask,~bit,__ATOMIC_ACQ_REL);
+  if (__atomic_fetch_and(&tglFenceKickActiveMask,~bit,__ATOMIC_ACQ_REL)&bit)
+   xePmRecordFenceKick();
+  return;
+ }
+ if (__atomic_fetch_and(&tglFenceKickActiveMask,~bit,__ATOMIC_ACQ_REL)&bit)
+  return; // our 200 us re-check also saw no new stamp; do not re-arm
+ if (!xePmFenceKickEnabled()) return;
+ xePmRecordFenceMiss();
+ __atomic_fetch_or(&tglFenceKickPendingMask,bit,__ATOMIC_ACQ_REL);
+ if (!__atomic_exchange_n(&tglFenceKickArmed,1,__ATOMIC_ACQ_REL)) {
+  uint64_t deadline=0;
+  clock_interval_to_deadline(200,kMicrosecondScale,&deadline);
+  thread_call_enter_delayed(tglFenceKickCall,deadline);
+ }
 }
 uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint64_t *usage,uint32_t *frequency) {
  __atomic_fetch_add(&tglHostRPSCalls,1ULL,__ATOMIC_RELAXED);
@@ -12364,6 +12436,36 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 						!memcmp(freqSite,freqReplace,sizeof(freqFind));
 				}
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLG4FreqCapsReady",g4FreqCapsReady);
+				patcher.clearError();
+			}
+			// Opt-in (-wex-pmg4) IOAccelFenceMachine missed flush-notify re-check (#130):
+			// eliminates 100-125 ms Metal/Vulkan/WebGL command-buffer completion spikes
+			// when PIPE_CONTROL Notify beats the GPU stamp write to CPU-visible RAM.
+			if (checkKernelArgument("-wex-pmg4") && size > 0x3AF80) {
+				static const uint8_t fnPrologue[] {0x55,0x48,0x89,0xE5,0x53,0x48,0x83,0xE4,0xC0,0x48,0x81,0xEC,0x80,0x00,0x00,0x00};
+				static const uint8_t csAccelLd[]  {0x48,0x8B,0x7F,0x10};
+				static const uint8_t evSrcCall[]  {0x48,0x8B,0x7B,0x60,0x48,0x8B,0x07,0x31,0xF6,0x31,0xD2,0x31,0xC9,0xFF,0x90,0xE0,0x01,0x00,0x00};
+				static const uint8_t ringIdxSt[]  {0x49,0x89,0x84,0x24,0xD8,0x15,0x00,0x00};
+				const auto fnSec=patcher.solveSymbol<mach_vm_address_t>(
+					index,"__ZN26IGHardwareCommandStreamer535handleFlushNotifyInterruptSecondaryEP22IOInterruptEventSourcei",address,size);
+				patcher.clearError();
+				bool fenceKickReady=false;
+				if (fnSec==address+0x39DFC &&
+				    !memcmp(reinterpret_cast<const void *>(address+0x39DFC),fnPrologue,sizeof(fnPrologue)) &&
+				    !memcmp(reinterpret_cast<const void *>(address+0x39E1E),csAccelLd,sizeof(csAccelLd)) &&
+				    !memcmp(reinterpret_cast<const void *>(address+0x3AF68),evSrcCall,sizeof(evSrcCall)) &&
+				    !memcmp(reinterpret_cast<const void *>(address+0x2AD1F),ringIdxSt,sizeof(ringIdxSt))) {
+					if (!tglFenceKickCall)
+						tglFenceKickCall=thread_call_allocate(tglFenceKickWorker,nullptr);
+					if (tglFenceKickCall) {
+						tglOrigFlushNotifySecondary=patcher.routeFunction(
+							fnSec,reinterpret_cast<mach_vm_address_t>(tglHandleFlushNotifySecondary),true);
+						fenceKickReady=tglOrigFlushNotifySecondary!=0 &&
+							patcher.getError()==KernelPatcher::Error::NoError;
+						patcher.clearError();
+					}
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLFenceKickReady",fenceKickReady);
 				patcher.clearError();
 			}
             // getGPUInfo enumerates physical engines from 0x9140. Keep its mask

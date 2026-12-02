@@ -305,11 +305,39 @@ inline bool isDriverlessTglD3Device(uint16_t vendor, uint16_t device) {
 	}
 }
 
+// Compute Gen12 HostRPS encoded frequency word (50 MHz policy units -> 16.67 MHz
+// hardware units at bits [31:23]) with an optional active-frame minimum MHz floor.
+// Preserves exact upstream tglHostRPSEncode behavior when minMhz <= 0.
+inline uint32_t applyGpuMinMhzFloor(uint32_t requested, uint32_t boost, uint32_t caps, int minMhz) {
+	const uint32_t lo = (caps >> 16) & 255U;
+	const uint32_t hi = caps & 255U;
+	if (!lo || lo > hi || hi > 85U)
+		return 0U;
+	uint32_t f = requested > boost ? requested : boost;
+	if (minMhz > 0) {
+		const uint32_t floorUnits = static_cast<uint32_t>((minMhz + 49) / 50);
+		if (floorUnits > f)
+			f = floorUnits;
+	}
+	if (f < lo) f = lo;
+	if (f > hi) f = hi;
+	return (f * 3U) << 23;
+}
+
+// Validate live debug.xepm.gpu_min_mhz values (0 = stock/off, or 100..1250 MHz).
+inline bool isValidGpuMinMhz(int mhz) {
+	return mhz == 0 || (mhz >= 100 && mhz <= 1250);
+}
+
 } // namespace XEPM
 
 #ifdef KERNEL
 class KernelPatcher;
 void xePmInstall(KernelPatcher &patcher);
+int  xePmGpuMinMhz();
+bool xePmFenceKickEnabled();
+void xePmRecordFenceMiss();
+void xePmRecordFenceKick();
 #endif
 
 #endif // KERN_XEPM_HPP

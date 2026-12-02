@@ -226,6 +226,35 @@ int main() {
 		assert(XEPM::recommendedAutoPl1Mw(0U, 15000U, 15000U) == 0U);
 		assert(XEPM::recommendedAutoPl1Mw(45000U, 15000U, 15000U) == 0U);     // > 28W rejected
 	}
+	// 9. Gen12 HostRPS active GT frequency floor (debug.xepm.gpu_min_mhz)
+	{
+		// RPn = 2 (100 MHz), RP1 = 8 (400 MHz), RP0 = 25 (1250 MHz) -> caps = 0x00020819
+		constexpr uint32_t kCaps = (2U << 16) | (8U << 8) | 25U;
+		// Stock behavior when minMhz == 0
+		assert(XEPM::applyGpuMinMhzFloor(4U, 0U, kCaps, 0) == ((4U * 3U) << 23));
+		assert(XEPM::applyGpuMinMhzFloor(4U, 12U, kCaps, 0) == ((12U * 3U) << 23));
+		assert(XEPM::applyGpuMinMhzFloor(1U, 0U, kCaps, 0) == ((2U * 3U) << 23));   // clamp lo
+		assert(XEPM::applyGpuMinMhzFloor(30U, 0U, kCaps, 0) == ((25U * 3U) << 23)); // clamp hi
+		// Active floor lifts low requests without capping higher boost requests
+		assert(XEPM::applyGpuMinMhzFloor(4U, 0U, kCaps, 800) == ((16U * 3U) << 23));
+		assert(XEPM::applyGpuMinMhzFloor(4U, 20U, kCaps, 800) == ((20U * 3U) << 23));
+		assert(XEPM::applyGpuMinMhzFloor(4U, 0U, kCaps, 775) == ((16U * 3U) << 23)); // ceil(775/50)=16
+		assert(XEPM::applyGpuMinMhzFloor(4U, 0U, kCaps, 1250) == ((25U * 3U) << 23));
+		assert(XEPM::applyGpuMinMhzFloor(4U, 0U, kCaps, 1400) == ((25U * 3U) << 23)); // clamp hi
+		// Invalid caps safely returns 0
+		assert(XEPM::applyGpuMinMhzFloor(4U, 0U, 0U, 800) == 0U);
+		assert(XEPM::applyGpuMinMhzFloor(4U, 0U, (26U << 16) | 25U, 800) == 0U);
+		assert(XEPM::applyGpuMinMhzFloor(4U, 0U, (2U << 16) | 86U, 800) == 0U);
+		// Live sysctl bounds validator
+		assert(XEPM::isValidGpuMinMhz(0));
+		assert(XEPM::isValidGpuMinMhz(100));
+		assert(XEPM::isValidGpuMinMhz(800));
+		assert(XEPM::isValidGpuMinMhz(1250));
+		assert(!XEPM::isValidGpuMinMhz(-1));
+		assert(!XEPM::isValidGpuMinMhz(50));
+		assert(!XEPM::isValidGpuMinMhz(99));
+		assert(!XEPM::isValidGpuMinMhz(1251));
+	}
 	return 0;
 }
 '''

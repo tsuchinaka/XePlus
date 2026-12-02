@@ -32,6 +32,10 @@ int gXpCstEnabled = 0;
 int gXpCstDisabled = 0;
 int gXpCstThrAdj = 0;
 int gXpD3Count = 0;
+int gXpGpuMinMhz = 0;      // 0 = stock HostRPS, or 100..1250 MHz active floor
+int gXpFenceKick = 1;      // 1 = enabled under -wex-pmg4 (0 = live A/B off)
+int gXpFenceMisses = 0;    // flush-notify interrupts that saw no changed stamp
+int gXpFenceKicks = 0;     // delayed 200us re-checks that woke IOAccelFenceMachine
 
 // RAPL / MCHBAR / Power Plane Policy state (safe read-only at boot, live-tunable via sysctl).
 uint32_t gXpRaplUnitShift = 0;
@@ -406,6 +410,30 @@ static int xpSysctlPolicy(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
 	return 0;
 }
 
+static int xpSysctlGpuMinMhz(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+	int val = __atomic_load_n(&gXpGpuMinMhz, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(nullptr, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!XEPM::isValidGpuMinMhz(val))
+		return EINVAL;
+	__atomic_store_n(&gXpGpuMinMhz, val, __ATOMIC_RELEASE);
+	SYSLOG("xepm", "gpu_min_mhz updated to %d MHz", val);
+	return 0;
+}
+
+static int xpSysctlFenceKick(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+	int val = __atomic_load_n(&gXpFenceKick, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(nullptr, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (val != 0 && val != 1)
+		return EINVAL;
+	__atomic_store_n(&gXpFenceKick, val, __ATOMIC_RELEASE);
+	SYSLOG("xepm", "fence_kick updated to %d", val);
+	return 0;
+}
+
 static void xpTuneCStates() {
 	if (!gXpCStateTablePtr || !gXpMwaitEdx) return;
 	XEPM::CStateEntry *tbl = *gXpCStateTablePtr;
@@ -487,6 +515,26 @@ SYSCTL_INT(_debug_xepm, OID_AUTO, rapl_flags, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpR
 SYSCTL_INT(_debug_xepm, OID_AUTO, psys_mw, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpPsysMw, 0, "Platform PSYS PL1 limit in mW (read-only)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, pp0_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, XEPM::kMsrPp0Policy, xpSysctlPolicy, "I", "CPU PP0 power plane priority (0..31)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, pp1_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, XEPM::kMsrPp1Policy, xpSysctlPolicy, "I", "iGPU PP1 power plane priority (0..31)");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, gpu_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlGpuMinMhz, "I", "HostRPS active GT floor in MHz (0=stock, 100..1250)");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, fence_kick, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlFenceKick, "I", "IOAccelFenceMachine missed flush-notify recheck (0=off, 1=on)");
+SYSCTL_INT(_debug_xepm, OID_AUTO, fence_misses, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpFenceMisses, 0, "Flush-notify interrupts with unchanged stamp cache");
+SYSCTL_INT(_debug_xepm, OID_AUTO, fence_kicks, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpFenceKicks, 0, "Delayed 200us stamp rechecks that kicked IOAccelFenceMachine");
+
+int xePmGpuMinMhz() {
+	return __atomic_load_n(&gXpGpuMinMhz, __ATOMIC_RELAXED);
+}
+
+bool xePmFenceKickEnabled() {
+	return __atomic_load_n(&gXpFenceKick, __ATOMIC_RELAXED) != 0;
+}
+
+void xePmRecordFenceMiss() {
+	__atomic_fetch_add(&gXpFenceMisses, 1, __ATOMIC_RELAXED);
+}
+
+void xePmRecordFenceKick() {
+	__atomic_fetch_add(&gXpFenceKicks, 1, __ATOMIC_RELAXED);
+}
 
 void xePmInstall(KernelPatcher &patcher) {
 	if (!checkKernelArgument("-wex-pmg4"))
@@ -552,6 +600,10 @@ void xePmInstall(KernelPatcher &patcher) {
 		sysctl_register_oid(&sysctl__debug_xepm_psys_mw);
 		sysctl_register_oid(&sysctl__debug_xepm_pp0_policy);
 		sysctl_register_oid(&sysctl__debug_xepm_pp1_policy);
+		sysctl_register_oid(&sysctl__debug_xepm_gpu_min_mhz);
+		sysctl_register_oid(&sysctl__debug_xepm_fence_kick);
+		sysctl_register_oid(&sysctl__debug_xepm_fence_misses);
+		sysctl_register_oid(&sysctl__debug_xepm_fence_kicks);
 		gXpSysctlRegistered = true;
 	}
 
