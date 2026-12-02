@@ -12,6 +12,7 @@
 #include <Headers/kern_mach.hpp>
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_util.hpp>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -29,6 +30,30 @@ int gXpCstEnabled = 0;
 int gXpCstDisabled = 0;
 int gXpCstThrAdj = 0;
 int gXpD3Count = 0;
+
+// RAPL / MCHBAR / Power Plane Policy state (safe read-only at boot, live-tunable via sysctl).
+uint32_t gXpRaplUnitShift = 0;
+int gXpPl1Mw = 0;
+int gXpPl2Mw = 0;
+int gXpRaplFlags = 0;
+int gXpPp0Policy = -1;
+int gXpPp1Policy = -1;
+uint32_t gXpMsrPl1Mw = 0;
+uint32_t gXpMsrPl2Mw = 0;
+uint32_t gXpMchPl1Mw = 0;
+uint32_t gXpMchPl2Mw = 0;
+uint32_t gXpTdpMw = 0;
+uint32_t gXpMaxMw = 0;
+uint32_t gXpMchbarBase = 0;
+IOMemoryDescriptor *gXpMchDesc = nullptr;
+IOMemoryMap *gXpMchMap = nullptr;
+volatile uint32_t *gXpMchRapl = nullptr;
+bool gXpRaplProbed = false;
+
+using Rdmsr64CarefullyFn = int (*)(uint32_t msr, uint64_t *val);
+using WrmsrCarefullyFn   = int (*)(uint32_t msr, uint64_t val);
+Rdmsr64CarefullyFn gXpRdmsr64Carefully = nullptr;
+WrmsrCarefullyFn   gXpWrmsrCarefully = nullptr;
 
 uint32_t gXpFnOffset = 0;
 uint32_t gXpMwaitEdx = 0;
@@ -49,6 +74,184 @@ static inline void xpWrmsr(uint32_t msr, uint64_t val) {
 	const uint32_t lo = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
 	const uint32_t hi = static_cast<uint32_t>(val >> 32);
 	asm volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
+}
+
+static bool xpRdmsrSafe(uint32_t msr, uint64_t &out) {
+	if (!gXpRdmsr64Carefully)
+		return false;
+	uint64_t v = 0;
+	if (gXpRdmsr64Carefully(msr, &v) != 0)
+		return false;
+	out = v;
+	return true;
+}
+
+static bool xpWrmsrSafe(uint32_t msr, uint64_t val) {
+	if (!gXpWrmsrCarefully)
+		return false;
+	return gXpWrmsrCarefully(msr, val) == 0;
+}
+
+static uint64_t xpReadMchRapl() {
+	if (!gXpMchRapl)
+		return 0ULL;
+	const uint32_t lo = gXpMchRapl[0];
+	const uint32_t hi = gXpMchRapl[1];
+	return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+static void xpWriteMchRapl(uint64_t val) {
+	if (!gXpMchRapl)
+		return;
+	gXpMchRapl[0] = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
+	gXpMchRapl[1] = static_cast<uint32_t>(val >> 32);
+}
+
+static void xpPublishRaplState() {
+	auto *root = IORegistryEntry::getRegistryRoot();
+	if (!root) return;
+	uint32_t state[12] = {
+		1U,
+		gXpRaplUnitShift,
+		gXpMsrPl1Mw,
+		gXpMsrPl2Mw,
+		gXpMchPl1Mw,
+		gXpMchPl2Mw,
+		static_cast<uint32_t>(gXpRaplFlags),
+		static_cast<uint32_t>(gXpPp0Policy),
+		static_cast<uint32_t>(gXpPp1Policy),
+		gXpTdpMw,
+		gXpMaxMw,
+		gXpMchbarBase
+	};
+	root->setProperty("WEXRaplState", state, static_cast<unsigned>(sizeof(state)));
+}
+
+static void xpRefreshRapl() {
+	if (!gXpRaplUnitShift)
+		return;
+	int flags = gXpMchRapl ? static_cast<int>(XEPM::kRaplMchbarReadyBit) : 0;
+	uint64_t msrLim = 0;
+	if (xpRdmsrSafe(XEPM::kMsrPkgPowerLimit, msrLim)) {
+		gXpMsrPl1Mw = XEPM::raplRawToMilliwatts(static_cast<uint32_t>(msrLim & 0x7FFFULL), gXpRaplUnitShift);
+		gXpMsrPl2Mw = XEPM::raplRawToMilliwatts(static_cast<uint32_t>((msrLim >> 32) & 0x7FFFULL), gXpRaplUnitShift);
+		if (XEPM::isRaplLocked(msrLim))
+			flags |= static_cast<int>(XEPM::kRaplLockMsrBit);
+	}
+	if (gXpMchRapl) {
+		const uint64_t mchLim = xpReadMchRapl();
+		if (mchLim != 0xFFFFFFFFFFFFFFFFULL) {
+			gXpMchPl1Mw = XEPM::raplRawToMilliwatts(static_cast<uint32_t>(mchLim & 0x7FFFULL), gXpRaplUnitShift);
+			gXpMchPl2Mw = XEPM::raplRawToMilliwatts(static_cast<uint32_t>((mchLim >> 32) & 0x7FFFULL), gXpRaplUnitShift);
+			if (XEPM::isRaplLocked(mchLim))
+				flags |= static_cast<int>(XEPM::kRaplLockMchbarBit);
+		}
+	}
+	uint64_t pp0 = 0, pp1 = 0;
+	if (xpRdmsrSafe(XEPM::kMsrPp0Policy, pp0))
+		gXpPp0Policy = static_cast<int>(pp0 & 0x1FULL);
+	if (xpRdmsrSafe(XEPM::kMsrPp1Policy, pp1))
+		gXpPp1Policy = static_cast<int>(pp1 & 0x1FULL);
+
+	gXpRaplFlags = flags;
+	gXpPl1Mw = static_cast<int>((gXpMchPl1Mw && gXpMchPl1Mw < gXpMsrPl1Mw) ? gXpMchPl1Mw : gXpMsrPl1Mw);
+	gXpPl2Mw = static_cast<int>((gXpMchPl2Mw && gXpMchPl2Mw < gXpMsrPl2Mw) ? gXpMchPl2Mw : gXpMsrPl2Mw);
+	xpPublishRaplState();
+}
+
+static void xpInitRapl() {
+	if (gXpRaplProbed) {
+		xpRefreshRapl();
+		return;
+	}
+	gXpRaplProbed = true;
+
+	uint64_t unitMsr = 0;
+	if (!xpRdmsrSafe(XEPM::kMsrRaplPowerUnit, unitMsr))
+		return;
+	gXpRaplUnitShift = XEPM::raplPowerUnitShift(unitMsr);
+	if (!gXpRaplUnitShift)
+		return;
+
+	uint64_t infoMsr = 0;
+	if (xpRdmsrSafe(XEPM::kMsrPkgPowerInfo, infoMsr)) {
+		gXpTdpMw = XEPM::raplRawToMilliwatts(static_cast<uint32_t>(infoMsr & 0x7FFFULL), gXpRaplUnitShift);
+		gXpMaxMw = XEPM::raplRawToMilliwatts(static_cast<uint32_t>((infoMsr >> 32) & 0x7FFFULL), gXpRaplUnitShift);
+	}
+
+	// Locate Tiger Lake Host Bridge (00:00.0) and map MCHBAR + 0x59A0 (1 page).
+	OSDictionary *matching = IOService::serviceMatching("IOPCIDevice");
+	if (matching) {
+		OSIterator *iter = IOService::getMatchingServices(matching);
+		matching->release();
+		if (iter) {
+			while (OSObject *obj = iter->getNextObject()) {
+				auto *dev = OSDynamicCast(IOPCIDevice, obj);
+				if (!dev) continue;
+				if (dev->getBusNumber() != 0 || dev->getDeviceNumber() != 0 || dev->getFunctionNumber() != 0)
+					continue;
+				const uint16_t vendor = dev->configRead16(0x00);
+				const uint16_t device = dev->configRead16(0x02);
+				if (!XEPM::isTglHostBridge(vendor, device))
+					continue;
+				const uint32_t lo = dev->configRead32(XEPM::kMchbarCfgOffset);
+				const uint32_t hi = dev->configRead32(XEPM::kMchbarCfgOffset + 4);
+				const uint64_t mchBase = XEPM::extractMchbarBase((static_cast<uint64_t>(hi) << 32) | lo);
+				if (!mchBase)
+					break;
+				auto *desc = IOMemoryDescriptor::withPhysicalAddress(
+					static_cast<IOPhysicalAddress>(mchBase + XEPM::kMchbarPageOffset),
+					0x1000, kIODirectionInOut);
+				if (desc) {
+					auto *map = desc->map(kIOMapInhibitCache);
+					if (map && map->getVirtualAddress()) {
+						auto *regs = reinterpret_cast<volatile uint32_t *>(
+							map->getVirtualAddress() + XEPM::kMchbarInPageOff);
+						const uint32_t probeLo = regs[0];
+						const uint32_t probePl1 = XEPM::raplRawToMilliwatts(probeLo & 0x7FFFU, gXpRaplUnitShift);
+						if (probeLo != 0xFFFFFFFFU && probePl1 >= 4000U && probePl1 <= 120000U) {
+							gXpMchDesc = desc;
+							gXpMchMap = map;
+							gXpMchRapl = regs;
+							gXpMchbarBase = static_cast<uint32_t>(mchBase);
+							break;
+						}
+						map->release();
+					}
+					desc->release();
+				}
+				break;
+			}
+			iter->release();
+		}
+	}
+
+	xpRefreshRapl();
+	SYSLOG("xepm", "RAPL ready: shift=%u msr=%u/%u mW mch=%u/%u mW flags=0x%x pp0=%d pp1=%d tdp=%u mW",
+	       gXpRaplUnitShift, gXpMsrPl1Mw, gXpMsrPl2Mw, gXpMchPl1Mw, gXpMchPl2Mw,
+	       gXpRaplFlags, gXpPp0Policy, gXpPp1Policy, gXpTdpMw);
+}
+
+static int xpApplyPowerLimit(int pl1Mw, int pl2Mw) {
+	if (!gXpRaplUnitShift)
+		return ENOTSUP;
+	bool wroteAny = false;
+	uint64_t msrCur = 0;
+	if (xpRdmsrSafe(XEPM::kMsrPkgPowerLimit, msrCur) && !XEPM::isRaplLocked(msrCur)) {
+		const uint64_t msrNext = XEPM::computePkgPowerLimit(msrCur, pl1Mw, pl2Mw, gXpRaplUnitShift);
+		if (xpWrmsrSafe(XEPM::kMsrPkgPowerLimit, msrNext))
+			wroteAny = true;
+	}
+	if (gXpMchRapl) {
+		const uint64_t mchCur = xpReadMchRapl();
+		if (mchCur != 0xFFFFFFFFFFFFFFFFULL && !XEPM::isRaplLocked(mchCur)) {
+			const uint64_t mchNext = XEPM::computePkgPowerLimit(mchCur, pl1Mw, pl2Mw, gXpRaplUnitShift);
+			xpWriteMchRapl(mchNext);
+			wroteAny = true;
+		}
+	}
+	xpRefreshRapl();
+	return wroteAny ? 0 : EPERM;
 }
 
 static inline void xpCpuid(uint32_t leaf, uint32_t &eax, uint32_t &ebx, uint32_t &ecx, uint32_t &edx) {
@@ -98,6 +301,43 @@ static int xpSysctlEpp(struct sysctl_oid *oidp, void *arg1, int arg2, struct sys
 		return EINVAL;
 	gXpEpp = val;
 	xpPublishState();
+	return 0;
+}
+
+static int xpSysctlPl1(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+	xpRefreshRapl();
+	int val = gXpPl1Mw;
+	const int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (val < static_cast<int>(XEPM::kRaplPl1MinMw) || val > static_cast<int>(XEPM::kRaplPl1MaxMw))
+		return EINVAL;
+	return xpApplyPowerLimit(val, -1);
+}
+
+static int xpSysctlPl2(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+	xpRefreshRapl();
+	int val = gXpPl2Mw;
+	const int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (val < static_cast<int>(XEPM::kRaplPl2MinMw) || val > static_cast<int>(XEPM::kRaplPl2MaxMw))
+		return EINVAL;
+	return xpApplyPowerLimit(-1, val);
+}
+
+static int xpSysctlPolicy(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+	const uint32_t msr = static_cast<uint32_t>(arg2);
+	xpRefreshRapl();
+	int val = (msr == XEPM::kMsrPp1Policy) ? gXpPp1Policy : gXpPp0Policy;
+	const int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (XEPM::sanitizePolicyWeight(val) < 0)
+		return EINVAL;
+	if (!xpWrmsrSafe(msr, static_cast<uint64_t>(val)))
+		return ENOTSUP;
+	xpRefreshRapl();
 	return 0;
 }
 
@@ -155,6 +395,7 @@ static void xpApply(thread_call_param_t, thread_call_param_t) {
 		gXpHwp = 1;
 	xpTuneCStates();
 	xpSleepDriverlessPci();
+	xpInitRapl();
 	xpPublishState();
 	if (gXpPass == 0 && gXpTimer) {
 		gXpPass = 1;
@@ -173,6 +414,11 @@ SYSCTL_INT(_debug_xepm, OID_AUTO, cst_on, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpCstEn
 SYSCTL_INT(_debug_xepm, OID_AUTO, cst_off, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpCstDisabled, 0, "XCPM C-states disabled");
 SYSCTL_INT(_debug_xepm, OID_AUTO, d3, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpD3Count, 0, "Driverless TGL PCI devices in D3hot");
 SYSCTL_INT(_debug_xepm, OID_AUTO, route, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpRoute, 0, "HWP write hook installed");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, pl1_mw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlPl1, "I", "RAPL PL1 sustained limit in mW (8000..28000)");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, pl2_mw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlPl2, "I", "RAPL PL2 turbo limit in mW (12000..35000)");
+SYSCTL_INT(_debug_xepm, OID_AUTO, rapl_flags, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpRaplFlags, 0, "RAPL lock/MCHBAR flags (b0=msrLock, b1=mchLock, b2=mchReady)");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, pp0_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, XEPM::kMsrPp0Policy, xpSysctlPolicy, "I", "CPU PP0 power plane priority (0..31)");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, pp1_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, XEPM::kMsrPp1Policy, xpSysctlPolicy, "I", "iGPU PP1 power plane priority (0..31)");
 
 void xePmInstall(KernelPatcher &patcher) {
 	if (!checkKernelArgument("-wex-pmg4"))
@@ -184,6 +430,13 @@ void xePmInstall(KernelPatcher &patcher) {
 
 	xpCpuid(0x06, eax, ebx, ecx, edx);
 	gXpHwpCap = (eax & (1U << 7)) != 0;
+
+	gXpRdmsr64Carefully = reinterpret_cast<Rdmsr64CarefullyFn>(
+		patcher.solveSymbol(KernelPatcher::KernelID, "_rdmsr64_carefully"));
+	patcher.clearError();
+	gXpWrmsrCarefully = reinterpret_cast<WrmsrCarefullyFn>(
+		patcher.solveSymbol(KernelPatcher::KernelID, "_wrmsr_carefully"));
+	patcher.clearError();
 
 	gXpCStateTablePtr = reinterpret_cast<XEPM::CStateEntry **>(
 		patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_cstate_table"));
@@ -219,6 +472,11 @@ void xePmInstall(KernelPatcher &patcher) {
 		sysctl_register_oid(&sysctl__debug_xepm_cst_off);
 		sysctl_register_oid(&sysctl__debug_xepm_d3);
 		sysctl_register_oid(&sysctl__debug_xepm_route);
+		sysctl_register_oid(&sysctl__debug_xepm_pl1_mw);
+		sysctl_register_oid(&sysctl__debug_xepm_pl2_mw);
+		sysctl_register_oid(&sysctl__debug_xepm_rapl_flags);
+		sysctl_register_oid(&sysctl__debug_xepm_pp0_policy);
+		sysctl_register_oid(&sysctl__debug_xepm_pp1_policy);
 		gXpSysctlRegistered = true;
 	}
 

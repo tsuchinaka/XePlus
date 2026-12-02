@@ -27,6 +27,108 @@ constexpr uint32_t kMsrPmEnable      = 0x770;
 constexpr uint32_t kMsrHwpRequestPkg = 0x772;
 constexpr uint32_t kMsrHwpRequest    = 0x774;
 
+// Intel RAPL & Power Plane Priority MSRs / Tiger Lake MCHBAR MMIO mirror.
+constexpr uint32_t kMsrRaplPowerUnit = 0x606;
+constexpr uint32_t kMsrPkgPowerLimit = 0x610;
+constexpr uint32_t kMsrPkgPowerInfo  = 0x614;
+constexpr uint32_t kMsrPp0Policy     = 0x63A;
+constexpr uint32_t kMsrPp1Policy     = 0x642;
+constexpr uint32_t kMchbarCfgOffset  = 0x48;
+constexpr uint32_t kMchbarRaplOffset = 0x59A0;
+constexpr uint32_t kMchbarPageOffset = 0x5000;
+constexpr uint32_t kMchbarInPageOff  = 0x9A0;
+
+constexpr uint32_t kRaplPl1MinMw     = 8000;  // 8 W safety floor
+constexpr uint32_t kRaplPl1MaxMw     = 28000; // 28 W Tiger Lake-U cTDP-up ceiling
+constexpr uint32_t kRaplPl2MinMw     = 12000; // 12 W safety floor
+constexpr uint32_t kRaplPl2MaxMw     = 35000; // 35 W Tiger Lake-U burst ceiling
+
+constexpr uint32_t kRaplLockMsrBit     = 1U << 0;
+constexpr uint32_t kRaplLockMchbarBit  = 1U << 1;
+constexpr uint32_t kRaplMchbarReadyBit = 1U << 2;
+
+inline uint32_t raplPowerUnitShift(uint64_t unitMsr) {
+	const uint32_t shift = static_cast<uint32_t>(unitMsr & 0xFU);
+	return (shift >= 1U && shift <= 8U) ? shift : 0U;
+}
+
+inline uint32_t raplRawToMilliwatts(uint32_t raw15, uint32_t shift) {
+	if (!shift || shift > 8U)
+		return 0U;
+	const uint64_t raw = static_cast<uint64_t>(raw15 & 0x7FFFU);
+	return static_cast<uint32_t>((raw * 1000ULL) >> shift);
+}
+
+inline uint32_t raplMilliwattsToRaw(uint32_t mw, uint32_t shift) {
+	if (!shift || shift > 8U)
+		return 0U;
+	const uint64_t raw = ((static_cast<uint64_t>(mw) << shift) + 500ULL) / 1000ULL;
+	return raw > 0x7FFFULL ? 0x7FFFU : static_cast<uint32_t>(raw);
+}
+
+inline bool isRaplLocked(uint64_t pkgPowerLimit) {
+	return (pkgPowerLimit & (1ULL << 63)) != 0ULL;
+}
+
+// Compute updated MSR_PKG_POWER_LIMIT / MCHBAR PACKAGE_RAPL_LIMIT value.
+// Refuses writes when bit 63 (LOCK) is set, clamps to Tiger Lake-U safe bounds,
+// preserves time-window and clamp bits, and never sets bit 63.
+inline uint64_t computePkgPowerLimit(uint64_t current, int pl1Mw, int pl2Mw, uint32_t shift) {
+	if (!shift || shift > 8U || isRaplLocked(current))
+		return current;
+	uint64_t next = current;
+	uint32_t effPl1 = raplRawToMilliwatts(static_cast<uint32_t>(current & 0x7FFFULL), shift);
+	if (pl1Mw >= 0) {
+		uint32_t clamped = static_cast<uint32_t>(pl1Mw);
+		if (clamped < kRaplPl1MinMw) clamped = kRaplPl1MinMw;
+		if (clamped > kRaplPl1MaxMw) clamped = kRaplPl1MaxMw;
+		const uint32_t raw1 = raplMilliwattsToRaw(clamped, shift);
+		next = (next & ~0x7FFFULL) | static_cast<uint64_t>(raw1) | (1ULL << 15);
+		effPl1 = clamped;
+	}
+	if (pl2Mw >= 0) {
+		uint32_t clamped = static_cast<uint32_t>(pl2Mw);
+		if (clamped < kRaplPl2MinMw) clamped = kRaplPl2MinMw;
+		if (clamped < effPl1) clamped = effPl1;
+		if (clamped > kRaplPl2MaxMw) clamped = kRaplPl2MaxMw;
+		const uint32_t raw2 = raplMilliwattsToRaw(clamped, shift);
+		next = (next & ~(0x7FFFULL << 32)) | (static_cast<uint64_t>(raw2) << 32) | (1ULL << 47);
+	}
+	return next & ~(1ULL << 63);
+}
+
+inline int sanitizePolicyWeight(int val) {
+	if (val < 0 || val > 31)
+		return -1;
+	return val;
+}
+
+inline bool isTglHostBridge(uint16_t vendor, uint16_t device) {
+	if (vendor != 0x8086)
+		return false;
+	switch (device) {
+	case 0x9A02:
+	case 0x9A04:
+	case 0x9A12:
+	case 0x9A14:
+	case 0x9A26:
+	case 0x9A36:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// Validate Tiger Lake Host Bridge MCHBAR register (PCI 00:00.0 offset 0x48).
+inline uint64_t extractMchbarBase(uint64_t reg48) {
+	if ((reg48 & 1ULL) == 0ULL)
+		return 0ULL;
+	const uint64_t base = reg48 & ~0x7FFFULL;
+	if (base == 0ULL || base >= 0x100000000ULL)
+		return 0ULL;
+	return base;
+}
+
 // Locate XCPM's HWP write helper in a bounded window after _xcpm_enable_pstate_ctrs.
 // Matches Sequoia 15.8.3 (+0x1140) and Tahoe (+0x1190) while refusing ambiguous hits.
 inline uint32_t findHwpWriteFunction(const uint8_t *base, size_t bufLen) {

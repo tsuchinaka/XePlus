@@ -13,6 +13,7 @@ HOST_CPP = (ROOT / 'WhateverXe/kern_host.cpp').read_text()
 assert 'checkKernelArgument("-wex-pmg4")' in XEPM_CPP
 assert 'int gXpEpp = -1;' in XEPM_CPP
 assert 'WEXPowerProfile' in XEPM_CPP
+assert 'WEXRaplState' in XEPM_CPP
 assert 'xePmInstall(patcher);' in HOST_CPP
 
 HARNESS = r'''
@@ -168,6 +169,54 @@ int main() {
 			assert(!XEPM::isDriverlessTglD3Device(0x8086, dev));
 		}
 	}
+
+	// 8. RAPL unit math, PL1/PL2 lock/clamp safety, MCHBAR validation, PP0/PP1 policy
+	{
+		assert(XEPM::raplPowerUnitShift(0x000A0E03ULL) == 3U); // 1/8 W on TGL
+		assert(XEPM::raplPowerUnitShift(0x0ULL) == 0U);
+		assert(XEPM::raplPowerUnitShift(0xFULL) == 0U);
+		assert(XEPM::raplRawToMilliwatts(120U, 3U) == 15000U); // 15 W
+		assert(XEPM::raplMilliwattsToRaw(22000U, 3U) == 176U); // 22 W
+		assert(XEPM::raplRawToMilliwatts(176U, 3U) == 22000U);
+
+		// Stock 15W/15W with time windows and clamp bits preserved
+		const uint64_t stock = (0x00428078ULL << 32) | 0x00DD8078ULL;
+		assert(!XEPM::isRaplLocked(stock));
+		const uint64_t up = XEPM::computePkgPowerLimit(stock, 22000, 28000, 3U);
+		assert(!XEPM::isRaplLocked(up));
+		assert(XEPM::raplRawToMilliwatts(static_cast<uint32_t>(up & 0x7FFFULL), 3U) == 22000U);
+		assert(XEPM::raplRawToMilliwatts(static_cast<uint32_t>((up >> 32) & 0x7FFFULL), 3U) == 28000U);
+		assert(((up >> 16) & 0xFFULL) == ((stock >> 16) & 0xFFULL)); // PL1 clamp + window preserved
+		assert(((up >> 48) & 0xFFULL) == ((stock >> 48) & 0xFFULL)); // PL2 clamp + window preserved
+
+		// Clamp extreme requests to Tiger Lake-U bounds and enforce PL2 >= PL1
+		const uint64_t hi = XEPM::computePkgPowerLimit(stock, 90000, 99000, 3U);
+		assert(XEPM::raplRawToMilliwatts(static_cast<uint32_t>(hi & 0x7FFFULL), 3U) == XEPM::kRaplPl1MaxMw);
+		assert(XEPM::raplRawToMilliwatts(static_cast<uint32_t>((hi >> 32) & 0x7FFFULL), 3U) == XEPM::kRaplPl2MaxMw);
+		const uint64_t lo = XEPM::computePkgPowerLimit(stock, 1000, 1000, 3U);
+		assert(XEPM::raplRawToMilliwatts(static_cast<uint32_t>(lo & 0x7FFFULL), 3U) == XEPM::kRaplPl1MinMw);
+		assert(XEPM::raplRawToMilliwatts(static_cast<uint32_t>((lo >> 32) & 0x7FFFULL), 3U) == XEPM::kRaplPl2MinMw);
+		const uint64_t inv = XEPM::computePkgPowerLimit(stock, 25000, 18000, 3U);
+		assert(XEPM::raplRawToMilliwatts(static_cast<uint32_t>((inv >> 32) & 0x7FFFULL), 3U) == 25000U);
+
+		// Locked RAPL (bit 63 = 1) must be left completely untouched
+		const uint64_t locked = stock | (1ULL << 63);
+		assert(XEPM::isRaplLocked(locked));
+		assert(XEPM::computePkgPowerLimit(locked, 22000, 28000, 3U) == locked);
+
+		// Host bridge & MCHBAR validation
+		assert(XEPM::isTglHostBridge(0x8086, 0x9A04));
+		assert(!XEPM::isTglHostBridge(0x8086, 0x9A78));
+		assert(XEPM::extractMchbarBase(0xFEDC0001ULL) == 0xFEDC0000ULL);
+		assert(XEPM::extractMchbarBase(0xFEDC0000ULL) == 0ULL); // enable bit 0 clear
+		assert(XEPM::extractMchbarBase(0x100000001ULL) == 0ULL); // >= 4 GiB rejected
+
+		// Policy weights
+		assert(XEPM::sanitizePolicyWeight(0) == 0);
+		assert(XEPM::sanitizePolicyWeight(31) == 31);
+		assert(XEPM::sanitizePolicyWeight(-1) == -1);
+		assert(XEPM::sanitizePolicyWeight(32) == -1);
+	}
 	return 0;
 }
 '''
@@ -190,6 +239,8 @@ if len(sys.argv) > 1:
     nm_out = subprocess.check_output(['nm', str(kpath)], text=True)
     pstate_va = None
     cstate_va = None
+    has_rdmsr64 = False
+    has_wrmsr = False
     for line in nm_out.splitlines():
         parts = line.split()
         if len(parts) == 3:
@@ -197,7 +248,12 @@ if len(sys.argv) > 1:
                 pstate_va = int(parts[0], 16)
             elif parts[2] == '_xcpm_cstate_table':
                 cstate_va = int(parts[0], 16)
+            elif parts[2] == '_rdmsr64_carefully':
+                has_rdmsr64 = True
+            elif parts[2] == '_wrmsr_carefully':
+                has_wrmsr = True
     assert pstate_va is not None and cstate_va is not None, 'missing XCPM symbols in kernel'
+    assert has_rdmsr64 and has_wrmsr, 'missing safe MSR KPI symbols in kernel'
     ncmds = struct.unpack_from('<I', kdata, 16)[0]
     off = 32
     pstate_fo = None
