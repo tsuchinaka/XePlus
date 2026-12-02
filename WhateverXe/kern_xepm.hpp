@@ -28,20 +28,26 @@ constexpr uint32_t kMsrHwpRequestPkg = 0x772;
 constexpr uint32_t kMsrHwpRequest    = 0x774;
 
 // Intel RAPL & Power Plane Priority MSRs / Tiger Lake MCHBAR MMIO mirror.
-constexpr uint32_t kMsrRaplPowerUnit = 0x606;
-constexpr uint32_t kMsrPkgPowerLimit = 0x610;
-constexpr uint32_t kMsrPkgPowerInfo  = 0x614;
-constexpr uint32_t kMsrPp0Policy     = 0x63A;
-constexpr uint32_t kMsrPp1Policy     = 0x642;
-constexpr uint32_t kMchbarCfgOffset  = 0x48;
-constexpr uint32_t kMchbarRaplOffset = 0x59A0;
-constexpr uint32_t kMchbarPageOffset = 0x5000;
-constexpr uint32_t kMchbarInPageOff  = 0x9A0;
+constexpr uint32_t kMsrRaplPowerUnit      = 0x606;
+constexpr uint32_t kMsrPkgPowerLimit      = 0x610;
+constexpr uint32_t kMsrPkgPowerInfo       = 0x614;
+constexpr uint32_t kMsrPp0Policy          = 0x63A;
+constexpr uint32_t kMsrPp1Policy          = 0x642;
+constexpr uint32_t kMsrPlatformPowerLimit = 0x65C;
+constexpr uint32_t kMchbarCfgOffset       = 0x48;
+constexpr uint32_t kMchbarRaplOffset      = 0x59A0;
+constexpr uint32_t kMchbarPageOffset      = 0x5000;
+constexpr uint32_t kMchbarInPageOff       = 0x9A0;
 
 constexpr uint32_t kRaplPl1MinMw     = 8000;  // 8 W safety floor
 constexpr uint32_t kRaplPl1MaxMw     = 28000; // 28 W Tiger Lake-U cTDP-up ceiling
 constexpr uint32_t kRaplPl2MinMw     = 12000; // 12 W safety floor
 constexpr uint32_t kRaplPl2MaxMw     = 35000; // 35 W Tiger Lake-U burst ceiling
+
+// Verified Tiger Lake-U G4 power-plane priority split: keeps UI/CPU snappy while
+// giving iGPU PP1 priority whenever CPU+GPU share a package power cap.
+constexpr int kAutoPp0Policy = 4;
+constexpr int kAutoPp1Policy = 28;
 
 constexpr uint32_t kRaplLockMsrBit     = 1U << 0;
 constexpr uint32_t kRaplLockMchbarBit  = 1U << 1;
@@ -127,6 +133,17 @@ inline uint64_t extractMchbarBase(uint64_t reg48) {
 	if (base == 0ULL || base >= 0x100000000ULL)
 		return 0ULL;
 	return base;
+}
+
+// Compute automatic PL1 target from silicon MSR_PKG_POWER_INFO TDP rating.
+// Only raises up to the chip's own rated TDP (<= 28 W), and returns 0 when
+// both MSR and active MCHBAR limits are already at or above that target.
+inline uint32_t recommendedAutoPl1Mw(uint32_t tdpInfoMw, uint32_t msrPl1Mw, uint32_t mchPl1Mw) {
+	if (tdpInfoMw < 15000U || tdpInfoMw > kRaplPl1MaxMw)
+		return 0U;
+	const bool msrNeedsBoost = msrPl1Mw > 0U && msrPl1Mw < tdpInfoMw;
+	const bool mchNeedsBoost = mchPl1Mw > 0U && mchPl1Mw < tdpInfoMw;
+	return (msrNeedsBoost || mchNeedsBoost) ? tdpInfoMw : 0U;
 }
 
 // Locate XCPM's HWP write helper in a bounded window after _xcpm_enable_pstate_ctrs.

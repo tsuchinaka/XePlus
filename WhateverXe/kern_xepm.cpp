@@ -13,9 +13,11 @@
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <sys/errno.h>
@@ -45,15 +47,24 @@ uint32_t gXpMchPl2Mw = 0;
 uint32_t gXpTdpMw = 0;
 uint32_t gXpMaxMw = 0;
 uint32_t gXpMchbarBase = 0;
+int gXpPsysMw = 0;
 IOMemoryDescriptor *gXpMchDesc = nullptr;
 IOMemoryMap *gXpMchMap = nullptr;
 volatile uint32_t *gXpMchRapl = nullptr;
 bool gXpRaplProbed = false;
+bool gXpPl1UserSet = false;
+bool gXpPolicyUserSet = false;
+int gXpWakeCount = 0;
+IONotifier *gXpPmNotifier = nullptr;
 
-using Rdmsr64CarefullyFn = int (*)(uint32_t msr, uint64_t *val);
-using WrmsrCarefullyFn   = int (*)(uint32_t msr, uint64_t val);
+using Rdmsr64CarefullyFn   = int (*)(uint32_t msr, uint64_t *val);
+using WrmsrCarefullyFn     = int (*)(uint32_t msr, uint64_t val);
+using RegSleepWakeFn       = IONotifier *(*)(IOServiceInterestHandler, void *, void *);
+using AckSleepWakeFn       = IOReturn (*)(void *);
 Rdmsr64CarefullyFn gXpRdmsr64Carefully = nullptr;
-WrmsrCarefullyFn   gXpWrmsrCarefully = nullptr;
+WrmsrCarefullyFn   gXpWrmsrCarefully   = nullptr;
+RegSleepWakeFn     gXpRegSleepWake     = nullptr;
+AckSleepWakeFn     gXpAckSleepWake     = nullptr;
 
 uint32_t gXpFnOffset = 0;
 uint32_t gXpMwaitEdx = 0;
@@ -153,6 +164,11 @@ static void xpRefreshRapl() {
 	if (xpRdmsrSafe(XEPM::kMsrPp1Policy, pp1))
 		gXpPp1Policy = static_cast<int>(pp1 & 0x1FULL);
 
+	uint64_t psys = 0;
+	if (xpRdmsrSafe(XEPM::kMsrPlatformPowerLimit, psys))
+		gXpPsysMw = static_cast<int>(
+			XEPM::raplRawToMilliwatts(static_cast<uint32_t>(psys & 0x7FFFULL), gXpRaplUnitShift));
+
 	gXpRaplFlags = flags;
 	gXpPl1Mw = static_cast<int>((gXpMchPl1Mw && gXpMchPl1Mw < gXpMsrPl1Mw) ? gXpMchPl1Mw : gXpMsrPl1Mw);
 	gXpPl2Mw = static_cast<int>((gXpMchPl2Mw && gXpMchPl2Mw < gXpMsrPl2Mw) ? gXpMchPl2Mw : gXpMsrPl2Mw);
@@ -227,8 +243,8 @@ static void xpInitRapl() {
 	}
 
 	xpRefreshRapl();
-	SYSLOG("xepm", "RAPL ready: shift=%u msr=%u/%u mW mch=%u/%u mW flags=0x%x pp0=%d pp1=%d tdp=%u mW",
-	       gXpRaplUnitShift, gXpMsrPl1Mw, gXpMsrPl2Mw, gXpMchPl1Mw, gXpMchPl2Mw,
+	SYSLOG("xepm", "RAPL ready: shift=%u msr=%u/%u mW mch=%u/%u mW psys=%d mW flags=0x%x pp0=%d pp1=%d tdp=%u mW",
+	       gXpRaplUnitShift, gXpMsrPl1Mw, gXpMsrPl2Mw, gXpMchPl1Mw, gXpMchPl2Mw, gXpPsysMw,
 	       gXpRaplFlags, gXpPp0Policy, gXpPp1Policy, gXpTdpMw);
 }
 
@@ -252,6 +268,52 @@ static int xpApplyPowerLimit(int pl1Mw, int pl2Mw) {
 	}
 	xpRefreshRapl();
 	return wroteAny ? 0 : EPERM;
+}
+
+static void xpAutoApplyRapl() {
+	if (!gXpRaplUnitShift)
+		return;
+	bool changed = false;
+	if (!gXpPl1UserSet && !(gXpRaplFlags & static_cast<int>(XEPM::kRaplLockMsrBit | XEPM::kRaplLockMchbarBit))) {
+		const uint32_t targetPl1 = XEPM::recommendedAutoPl1Mw(gXpTdpMw, gXpMsrPl1Mw, gXpMchPl1Mw);
+		if (targetPl1 > 0 && xpApplyPowerLimit(static_cast<int>(targetPl1), -1) == 0)
+			changed = true;
+	}
+	if (!gXpPolicyUserSet) {
+		if (gXpPp0Policy != XEPM::kAutoPp0Policy &&
+		    xpWrmsrSafe(XEPM::kMsrPp0Policy, static_cast<uint64_t>(XEPM::kAutoPp0Policy)))
+			changed = true;
+		if (gXpPp1Policy != XEPM::kAutoPp1Policy &&
+		    xpWrmsrSafe(XEPM::kMsrPp1Policy, static_cast<uint64_t>(XEPM::kAutoPp1Policy)))
+			changed = true;
+	}
+	if (changed) {
+		xpRefreshRapl();
+		SYSLOG("xepm", "auto G4 power applied: msr=%u/%u mW mch=%u/%u mW pp0=%d pp1=%d",
+		       gXpMsrPl1Mw, gXpMsrPl2Mw, gXpMchPl1Mw, gXpMchPl2Mw, gXpPp0Policy, gXpPp1Policy);
+	}
+}
+
+static IOReturn xpSleepWakeCallback(void *, void *, UInt32 messageType, IOService *, void *messageArgument, vm_size_t) {
+	if (messageArgument &&
+	    (messageType == kIOMessageCanSystemSleep || messageType == kIOMessageSystemWillSleep)) {
+		if (gXpAckSleepWake)
+			gXpAckSleepWake(messageArgument);
+	} else if (messageType == kIOMessageSystemHasPoweredOn) {
+		++gXpWakeCount;
+		if (gXpTimer) {
+			uint64_t deadline = 0;
+			clock_interval_to_deadline(1, kSecondScale, &deadline);
+			thread_call_enter_delayed(gXpTimer, deadline);
+		}
+	}
+	return kIOReturnSuccess;
+}
+
+static void xpEnsureWakeInterest() {
+	if (gXpPmNotifier || !gXpRegSleepWake)
+		return;
+	gXpPmNotifier = gXpRegSleepWake(xpSleepWakeCallback, nullptr, nullptr);
 }
 
 static inline void xpCpuid(uint32_t leaf, uint32_t &eax, uint32_t &ebx, uint32_t &ecx, uint32_t &edx) {
@@ -312,6 +374,7 @@ static int xpSysctlPl1(struct sysctl_oid *oidp, void *arg1, int arg2, struct sys
 		return err;
 	if (val < static_cast<int>(XEPM::kRaplPl1MinMw) || val > static_cast<int>(XEPM::kRaplPl1MaxMw))
 		return EINVAL;
+	gXpPl1UserSet = true;
 	return xpApplyPowerLimit(val, -1);
 }
 
@@ -323,6 +386,7 @@ static int xpSysctlPl2(struct sysctl_oid *oidp, void *arg1, int arg2, struct sys
 		return err;
 	if (val < static_cast<int>(XEPM::kRaplPl2MinMw) || val > static_cast<int>(XEPM::kRaplPl2MaxMw))
 		return EINVAL;
+	gXpPl1UserSet = true;
 	return xpApplyPowerLimit(-1, val);
 }
 
@@ -337,6 +401,7 @@ static int xpSysctlPolicy(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
 		return EINVAL;
 	if (!xpWrmsrSafe(msr, static_cast<uint64_t>(val)))
 		return ENOTSUP;
+	gXpPolicyUserSet = true;
 	xpRefreshRapl();
 	return 0;
 }
@@ -396,6 +461,8 @@ static void xpApply(thread_call_param_t, thread_call_param_t) {
 	xpTuneCStates();
 	xpSleepDriverlessPci();
 	xpInitRapl();
+	xpAutoApplyRapl();
+	xpEnsureWakeInterest();
 	xpPublishState();
 	if (gXpPass == 0 && gXpTimer) {
 		gXpPass = 1;
@@ -417,6 +484,7 @@ SYSCTL_INT(_debug_xepm, OID_AUTO, route, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpRoute,
 SYSCTL_PROC(_debug_xepm, OID_AUTO, pl1_mw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlPl1, "I", "RAPL PL1 sustained limit in mW (8000..28000)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, pl2_mw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlPl2, "I", "RAPL PL2 turbo limit in mW (12000..35000)");
 SYSCTL_INT(_debug_xepm, OID_AUTO, rapl_flags, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpRaplFlags, 0, "RAPL lock/MCHBAR flags (b0=msrLock, b1=mchLock, b2=mchReady)");
+SYSCTL_INT(_debug_xepm, OID_AUTO, psys_mw, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpPsysMw, 0, "Platform PSYS PL1 limit in mW (read-only)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, pp0_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, XEPM::kMsrPp0Policy, xpSysctlPolicy, "I", "CPU PP0 power plane priority (0..31)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, pp1_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, XEPM::kMsrPp1Policy, xpSysctlPolicy, "I", "iGPU PP1 power plane priority (0..31)");
 
@@ -436,6 +504,12 @@ void xePmInstall(KernelPatcher &patcher) {
 	patcher.clearError();
 	gXpWrmsrCarefully = reinterpret_cast<WrmsrCarefullyFn>(
 		patcher.solveSymbol(KernelPatcher::KernelID, "_wrmsr_carefully"));
+	patcher.clearError();
+	gXpRegSleepWake = reinterpret_cast<RegSleepWakeFn>(
+		patcher.solveSymbol(KernelPatcher::KernelID, "_registerSleepWakeInterest"));
+	patcher.clearError();
+	gXpAckSleepWake = reinterpret_cast<AckSleepWakeFn>(
+		patcher.solveSymbol(KernelPatcher::KernelID, "_acknowledgeSleepWakeNotification"));
 	patcher.clearError();
 
 	gXpCStateTablePtr = reinterpret_cast<XEPM::CStateEntry **>(
@@ -475,6 +549,7 @@ void xePmInstall(KernelPatcher &patcher) {
 		sysctl_register_oid(&sysctl__debug_xepm_pl1_mw);
 		sysctl_register_oid(&sysctl__debug_xepm_pl2_mw);
 		sysctl_register_oid(&sysctl__debug_xepm_rapl_flags);
+		sysctl_register_oid(&sysctl__debug_xepm_psys_mw);
 		sysctl_register_oid(&sysctl__debug_xepm_pp0_policy);
 		sysctl_register_oid(&sysctl__debug_xepm_pp1_policy);
 		gXpSysctlRegistered = true;

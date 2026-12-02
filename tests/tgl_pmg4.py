@@ -216,6 +216,15 @@ int main() {
 		assert(XEPM::sanitizePolicyWeight(31) == 31);
 		assert(XEPM::sanitizePolicyWeight(-1) == -1);
 		assert(XEPM::sanitizePolicyWeight(32) == -1);
+
+		// Auto PL1 boost uses silicon TDP ceiling safely and is idempotent
+		assert(XEPM::recommendedAutoPl1Mw(28000U, 15000U, 15000U) == 28000U);
+		assert(XEPM::recommendedAutoPl1Mw(28000U, 28000U, 15000U) == 28000U); // MCH lagging
+		assert(XEPM::recommendedAutoPl1Mw(28000U, 28000U, 28000U) == 0U);     // already applied
+		assert(XEPM::recommendedAutoPl1Mw(28000U, 28000U, 0U) == 0U);         // no MCHBAR
+		assert(XEPM::recommendedAutoPl1Mw(15000U, 15000U, 15000U) == 0U);     // 15W-rated die stays 15W
+		assert(XEPM::recommendedAutoPl1Mw(0U, 15000U, 15000U) == 0U);
+		assert(XEPM::recommendedAutoPl1Mw(45000U, 15000U, 15000U) == 0U);     // > 28W rejected
 	}
 	return 0;
 }
@@ -241,6 +250,8 @@ if len(sys.argv) > 1:
     cstate_va = None
     has_rdmsr64 = False
     has_wrmsr = False
+    has_sleep_reg = False
+    has_sleep_ack = False
     for line in nm_out.splitlines():
         parts = line.split()
         if len(parts) == 3:
@@ -252,8 +263,13 @@ if len(sys.argv) > 1:
                 has_rdmsr64 = True
             elif parts[2] == '_wrmsr_carefully':
                 has_wrmsr = True
+            elif parts[2] == '_registerSleepWakeInterest':
+                has_sleep_reg = True
+            elif parts[2] == '_acknowledgeSleepWakeNotification':
+                has_sleep_ack = True
     assert pstate_va is not None and cstate_va is not None, 'missing XCPM symbols in kernel'
     assert has_rdmsr64 and has_wrmsr, 'missing safe MSR KPI symbols in kernel'
+    assert has_sleep_reg and has_sleep_ack, 'missing sleep/wake interest KPI symbols in kernel'
     ncmds = struct.unpack_from('<I', kdata, 16)[0]
     off = 32
     pstate_fo = None
