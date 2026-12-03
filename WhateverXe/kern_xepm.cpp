@@ -25,7 +25,10 @@
 
 namespace {
 
-int gXpHwp = 0;
+// Read-mostly configuration flags (written only at init or via sysctl).
+// Kept on their own 64-byte cache line away from frequently updated IRQ/RPS
+// atomic counters below to avoid cross-core MESI false sharing.
+alignas(64) int gXpHwp = 0;
 int gXpRoute = 0;
 int gXpEpp = -1; // -1 = preserve stock XCPM balanced EPP (do not starve UHD G4)
 int gXpCstEnabled = 0;
@@ -34,17 +37,20 @@ int gXpCstThrAdj = 0;
 int gXpD3Count = 0;
 int gXpGpuMinMhz = 0;      // 0 = stock HostRPS, or 100..1250 MHz active floor
 int gXpFenceKick = 1;      // 1 = enabled under -wex-pmg4 (0 = live A/B off)
-int gXpFenceMisses = 0;    // flush-notify interrupts that saw no changed stamp
-int gXpFenceKicks = 0;     // delayed 200us re-checks that woke IOAccelFenceMachine
 int gXpCstActive = 1;      // 1 = C6/C8/C10 tuned table active, 0 = original XCPM table restored
 int gXpHybridCpu = 0;      // 1 on Intel hybrid P/E CPUs (ADL/RPL broad support, untested)
-uint32_t gXpGtFreqMhz = 0;
 bool gXpHasLeaf1A = false;
 uint32_t gXpNominalRatio = 0;
-XEPM::CStateEntry gXpCStateOrig[16] {};
+
+// Hot IRQ / IOWorkLoop / HostRPS counters (isolated on a dedicated cache line).
+alignas(64) int gXpFenceMisses = 0; // flush-notify interrupts that saw no changed stamp
+int gXpFenceKicks = 0;              // delayed 200us re-checks that woke IOAccelFenceMachine
+uint32_t gXpGtFreqMhz = 0;
+
+// Cold C-state backup and RAPL / MCHBAR / Power Plane Policy state.
+alignas(64) XEPM::CStateEntry gXpCStateOrig[16] {};
 size_t gXpCStateOrigCount = 0;
 
-// RAPL / MCHBAR / Power Plane Policy state (safe read-only at boot, live-tunable via sysctl).
 uint32_t gXpRaplUnitShift = 0;
 int gXpPl1Mw = 0;
 int gXpPl2Mw = 0;

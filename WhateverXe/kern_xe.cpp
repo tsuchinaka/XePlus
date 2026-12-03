@@ -160,6 +160,8 @@ static TGLSameTail::State tglSameTailState{},tglSameTailFailure{};
 static TGLSubmitHistory::History<> tglSubmitHistory;
 static bool tglSameTailSerialize(void *,void *,OSSerialize *);
 static bool tglGSYNCReady,tglGSYNCObserveReady;
+static bool tglDiagEnabled;
+static bool tglHoldRenderWake;
 static constexpr uint32_t tglTahoeDisabledTrials=31; // 1 completion, 2 indirect, 4 same-tail, 8 GSYNC, 16 RPCS
 static bool tglSameTailRestoreEnabled;
 // schema, attempts, writes, already disabled, guard failures, readback failures,
@@ -745,13 +747,16 @@ static void tglHandleFlushNotifySecondary(void *cs,void *evSrc,int count) {
  if (slot<0) return;
  const uint32_t bit=1U<<static_cast<unsigned>(slot);
  const uint64_t afterIdx=*reinterpret_cast<const volatile uint64_t *>(reinterpret_cast<const uint8_t *>(accel)+0x15D8);
- if (afterIdx!=beforeIdx) {
-  __atomic_fetch_and(&tglFenceKickPendingMask,~bit,__ATOMIC_ACQ_REL);
-  if (__atomic_fetch_and(&tglFenceKickActiveMask,~bit,__ATOMIC_ACQ_REL)&bit)
+ if (__builtin_expect(afterIdx!=beforeIdx,1)) {
+  if (__builtin_expect(__atomic_load_n(&tglFenceKickPendingMask,__ATOMIC_ACQUIRE)&bit,0))
+   __atomic_fetch_and(&tglFenceKickPendingMask,~bit,__ATOMIC_ACQ_REL);
+  if (__builtin_expect(__atomic_load_n(&tglFenceKickActiveMask,__ATOMIC_ACQUIRE)&bit,0) &&
+      (__atomic_fetch_and(&tglFenceKickActiveMask,~bit,__ATOMIC_ACQ_REL)&bit))
    xePmRecordFenceKick();
   return;
  }
- if (__atomic_fetch_and(&tglFenceKickActiveMask,~bit,__ATOMIC_ACQ_REL)&bit)
+ if (__builtin_expect(__atomic_load_n(&tglFenceKickActiveMask,__ATOMIC_ACQUIRE)&bit,0) &&
+     (__atomic_fetch_and(&tglFenceKickActiveMask,~bit,__ATOMIC_ACQ_REL)&bit))
   return; // our 200 us re-check also saw no new stamp; do not re-arm
  if (!xePmFenceKickEnabled()) return;
  xePmRecordFenceMiss();
@@ -12827,6 +12832,9 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				dmaWriteOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,jump,sizeof(jump));
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLGuCDMAWriteObservationRouted",dmaWriteOK);
+			tglDiagEnabled=checkKernelArgument("-wex-diag");
+			tglHoldRenderWake=checkKernelArgument("-wex-tgl-hold-render-wake");
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLDiagEnabled",tglDiagEnabled);
 			bool hostOK=true;
 			if (checkKernelArgument("-disablegfxfirmware")) {
 				KernelPatcher::RouteRequest host[] {
@@ -16971,8 +16979,9 @@ void tglCaptureHangDetail(const TGLHangPending::Capture &pending,const uint8_t *
 }
 
 static void tglSubmitHistoryRecord(void *owner,void *streamer,uint32_t ordinal,unsigned phase) {
- if(!tglSameTailEnabled || !tglHangPreStopReady || tglSubmitHistory.stopped() ||
-    !tglVM.nofault || owner!=tglHost.owner || streamer!=tglCSBEngines[0].streamer)return;
+ if((!tglDiagEnabled && phase<2) || !tglSameTailEnabled || !tglHangPreStopReady ||
+    tglSubmitHistory.stopped() || !tglVM.nofault || owner!=tglHost.owner ||
+    streamer!=tglCSBEngines[0].streamer)return;
  auto base=tglHostBase();if(!base)return;
  TGLSubmitHistory::Record r{};r.q[0]=1;tglHostClock(r.q+1);
  r.q[3]=ordinal;r.q[4]=phase;r.q[5]=reinterpret_cast<uint64_t>(owner);
@@ -17466,72 +17475,79 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
   }
   tglCSBForceWake[0](renderWakeOwner,true,1);
   if(tglGSYNCObserveReady && renderWakeOwner==tglHost.owner && streamer==tglCSBEngines[0].streamer) {
-   if(auto base=tglHostBase()) {
-    const auto ack=*reinterpret_cast<volatile uint32_t *>(base+0xD84);
-    auto read=[&](uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(base+reg);};
-    auto write=[&](uint32_t reg,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+reg)=v;};
-    // Initialize before the first native request at boot and once after any
-    // wake/GT reset that increments the RCS CSB reset generation (issue #267).
-    // Later brackets only verify retention; never change a live GSYNC domain.
-    static uint64_t tglGSYNCAppliedReset {UINT64_MAX};
-    const uint64_t rcsResetGen = tglCSBEngines[0].resets;
-    const bool initialize = TGLGSYNC::needsInitialize(
-        tglGSYNCReady, n, tglHost.startingOwner == renderWakeOwner,
-        rcsResetGen, tglGSYNCAppliedReset);
-    const auto r=TGLGSYNC::apply(true,ack!=UINT32_MAX && (ack&2),initialize,read,write);
-    if(r.status==TGLGSYNC::AlreadyDisabled || r.status==TGLGSYNC::Applied)
-     tglGSYNCAppliedReset=rcsResetGen;
-    const auto ordinal=__atomic_fetch_add(tglGSYNCState+1,1ULL,__ATOMIC_RELAXED);
-    if(r.wrote)__atomic_fetch_add(tglGSYNCState+2,1ULL,__ATOMIC_RELAXED);
-    if(r.status==TGLGSYNC::AlreadyDisabled)__atomic_fetch_add(tglGSYNCState+3,1ULL,__ATOMIC_RELAXED);
-    if(r.status==TGLGSYNC::Rejected || r.status==TGLGSYNC::InvalidRegister || r.status==TGLGSYNC::WriteInhibited)
-     __atomic_fetch_add(tglGSYNCState+4,1ULL,__ATOMIC_RELAXED);
-    if(r.status==TGLGSYNC::ReadbackMismatch)__atomic_fetch_add(tglGSYNCState+5,1ULL,__ATOMIC_RELAXED);
-    __atomic_store_n(tglGSYNCState+8,r.before,__ATOMIC_RELAXED);
-    __atomic_store_n(tglGSYNCState+9,r.after,__ATOMIC_RELAXED);
-    __atomic_store_n(tglGSYNCState+11,n,__ATOMIC_RELAXED);
-    if(!ordinal) {
-     __atomic_store_n(tglGSYNCState+6,r.before,__ATOMIC_RELAXED);
-     __atomic_store_n(tglGSYNCState+7,r.after,__ATOMIC_RELAXED);
-     __atomic_store_n(tglGSYNCState+10,n,__ATOMIC_RELAXED);
-     __atomic_store_n(tglGSYNCState+12,1ULL,__ATOMIC_RELEASE);
+   // Initialize before the first native request at boot and once after any
+   // wake/GT reset that increments the RCS CSB reset generation (issue #267).
+   // Skip per-submit MMIO verification once applied for the current reset
+   // generation unless -wex-diag is enabled.
+   static uint64_t tglGSYNCAppliedReset {UINT64_MAX};
+   const uint64_t rcsResetGen = tglCSBEngines[0].resets;
+   const bool initialize = TGLGSYNC::needsInitialize(
+       tglGSYNCReady, n, tglHost.startingOwner == renderWakeOwner,
+       rcsResetGen, tglGSYNCAppliedReset);
+   if (__builtin_expect(initialize || tglDiagEnabled, 0)) {
+    if(auto base=tglHostBase()) {
+     const auto ack=*reinterpret_cast<volatile uint32_t *>(base+0xD84);
+     auto read=[&](uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(base+reg);};
+     auto write=[&](uint32_t reg,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+reg)=v;};
+     const auto r=TGLGSYNC::apply(true,ack!=UINT32_MAX && (ack&2),initialize,read,write);
+     if(r.status==TGLGSYNC::AlreadyDisabled || r.status==TGLGSYNC::Applied)
+      tglGSYNCAppliedReset=rcsResetGen;
+     const auto ordinal=__atomic_fetch_add(tglGSYNCState+1,1ULL,__ATOMIC_RELAXED);
+     if(r.wrote)__atomic_fetch_add(tglGSYNCState+2,1ULL,__ATOMIC_RELAXED);
+     if(r.status==TGLGSYNC::AlreadyDisabled)__atomic_fetch_add(tglGSYNCState+3,1ULL,__ATOMIC_RELAXED);
+     if(r.status==TGLGSYNC::Rejected || r.status==TGLGSYNC::InvalidRegister || r.status==TGLGSYNC::WriteInhibited)
+      __atomic_fetch_add(tglGSYNCState+4,1ULL,__ATOMIC_RELAXED);
+     if(r.status==TGLGSYNC::ReadbackMismatch)__atomic_fetch_add(tglGSYNCState+5,1ULL,__ATOMIC_RELAXED);
+     __atomic_store_n(tglGSYNCState+8,r.before,__ATOMIC_RELAXED);
+     __atomic_store_n(tglGSYNCState+9,r.after,__ATOMIC_RELAXED);
+     __atomic_store_n(tglGSYNCState+11,n,__ATOMIC_RELAXED);
+     if(!ordinal) {
+      __atomic_store_n(tglGSYNCState+6,r.before,__ATOMIC_RELAXED);
+      __atomic_store_n(tglGSYNCState+7,r.after,__ATOMIC_RELAXED);
+      __atomic_store_n(tglGSYNCState+10,n,__ATOMIC_RELAXED);
+      __atomic_store_n(tglGSYNCState+12,1ULL,__ATOMIC_RELEASE);
+     }
     }
    }
   }
   if (n<arrsize(tglHost.submit)) tglHost.submit[n].q[49]=*reinterpret_cast<volatile uint32_t *>(renderWakeOwner+0x1290);
   // Sparse resident-state receipt during existing RCS forcewake; no GPU write.
-  // This is not a claim to identify the incoming or currently executing draw.
+  // Capture the first submit at boot for IORegistry sanity checks, and gate
+  // ongoing periodic MMIO sampling behind -wex-diag to keep submits fast.
   const auto cpsOrdinal=__atomic_add_fetch(&tglCPSCounts[4],1,__ATOMIC_RELAXED);
-  if(tglRPCSPowerReady && (cpsOrdinal<=8 || !(cpsOrdinal&255))) {
-   uint32_t bank=2;uint64_t item=0,context=0;const auto sp=reinterpret_cast<uint64_t>(streamer);
-   if(tglVM.nofault(sp+0x50,reinterpret_cast<uint64_t>(&bank),4)==4 && bank<2 &&
-      tglVMRead(sp+0x30+(1-bank)*16,item) && item)tglVMRead(item,context);
-   tglRPCSPowerObserve(renderWakeOwner,context,n,0);
-  }
-  if (cpsOrdinal<=8 || !(cpsOrdinal&255)) if (auto b=tglHostBase()) {
-   const auto mcrBefore=*reinterpret_cast<volatile uint32_t *>(b+0xFDC);
-   const auto row=*reinterpret_cast<volatile uint32_t *>(b+0xE4F4);
-   const auto mcrAfter=*reinterpret_cast<volatile uint32_t *>(b+0xFDC);
-   const auto earlyOrdinal=__atomic_fetch_add(&tglEarlyReadCounts[0],1,__ATOMIC_RELAXED);
-   if(!earlyOrdinal) {tglEarlyReadCounts[5]=row;tglEarlyReadCounts[7]=mcrBefore;}
-   tglEarlyReadCounts[6]=row;tglEarlyReadCounts[8]=mcrAfter;
-   if(row==UINT32_MAX || mcrBefore==UINT32_MAX || mcrAfter==UINT32_MAX)
-    __atomic_fetch_add(&tglEarlyReadCounts[1],1,__ATOMIC_RELAXED);
-   else if(mcrBefore!=mcrAfter)__atomic_fetch_add(&tglEarlyReadCounts[2],1,__ATOMIC_RELAXED);
-   else __atomic_fetch_add(&tglEarlyReadCounts[(row&0x4000)?3:4],1,__ATOMIC_RELAXED);
-   const auto redirect=*reinterpret_cast<volatile uint32_t *>(b+0x731C);
-   __atomic_store_n(&tglStateRedirectCounts[3],redirect,__ATOMIC_RELAXED);
-   if(redirect==UINT32_MAX)__atomic_fetch_add(&tglStateRedirectCounts[2],1,__ATOMIC_RELAXED);
-   else if(redirect&(1U<<11))__atomic_fetch_add(&tglStateRedirectCounts[1],1,__ATOMIC_RELAXED);
-   __atomic_fetch_add(&tglStateRedirectCounts[0],1,__ATOMIC_RELAXED);
-   const auto v=*reinterpret_cast<volatile uint32_t *>(b+0x7304);
-   __atomic_store_n(&tglCPSCounts[8],v,__ATOMIC_RELAXED);
-   const auto ptr=*reinterpret_cast<volatile uint32_t *>(b+0x21C0);
-   __atomic_store_n(&tglCPSCounts[9],ptr,__ATOMIC_RELAXED);
-   const auto expected=__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED);
-   __atomic_fetch_add(&tglCPSCounts[ptr==expected?10:11],1,__ATOMIC_RELAXED);
-   __atomic_fetch_add(&tglCPSCounts[(v&0x200)?6:7],1,__ATOMIC_RELAXED);
-   __atomic_fetch_add(&tglCPSCounts[5],1,__ATOMIC_RELAXED);
+  const bool diagSample=__builtin_expect(cpsOrdinal==1 || (tglDiagEnabled && (cpsOrdinal<=8 || !(cpsOrdinal&255))),0);
+  if(diagSample) {
+   if(tglRPCSPowerReady) {
+    uint32_t bank=2;uint64_t item=0,context=0;const auto sp=reinterpret_cast<uint64_t>(streamer);
+    if(tglVM.nofault(sp+0x50,reinterpret_cast<uint64_t>(&bank),4)==4 && bank<2 &&
+       tglVMRead(sp+0x30+(1-bank)*16,item) && item)tglVMRead(item,context);
+    tglRPCSPowerObserve(renderWakeOwner,context,n,0);
+   }
+   if (auto b=tglHostBase()) {
+    const auto mcrBefore=*reinterpret_cast<volatile uint32_t *>(b+0xFDC);
+    const auto row=*reinterpret_cast<volatile uint32_t *>(b+0xE4F4);
+    const auto mcrAfter=*reinterpret_cast<volatile uint32_t *>(b+0xFDC);
+    const auto earlyOrdinal=__atomic_fetch_add(&tglEarlyReadCounts[0],1,__ATOMIC_RELAXED);
+    if(!earlyOrdinal) {tglEarlyReadCounts[5]=row;tglEarlyReadCounts[7]=mcrBefore;}
+    tglEarlyReadCounts[6]=row;tglEarlyReadCounts[8]=mcrAfter;
+    if(row==UINT32_MAX || mcrBefore==UINT32_MAX || mcrAfter==UINT32_MAX)
+     __atomic_fetch_add(&tglEarlyReadCounts[1],1,__ATOMIC_RELAXED);
+    else if(mcrBefore!=mcrAfter)__atomic_fetch_add(&tglEarlyReadCounts[2],1,__ATOMIC_RELAXED);
+    else __atomic_fetch_add(&tglEarlyReadCounts[(row&0x4000)?3:4],1,__ATOMIC_RELAXED);
+    const auto redirect=*reinterpret_cast<volatile uint32_t *>(b+0x731C);
+    __atomic_store_n(&tglStateRedirectCounts[3],redirect,__ATOMIC_RELAXED);
+    if(redirect==UINT32_MAX)__atomic_fetch_add(&tglStateRedirectCounts[2],1,__ATOMIC_RELAXED);
+    else if(redirect&(1U<<11))__atomic_fetch_add(&tglStateRedirectCounts[1],1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&tglStateRedirectCounts[0],1,__ATOMIC_RELAXED);
+    const auto v=*reinterpret_cast<volatile uint32_t *>(b+0x7304);
+    __atomic_store_n(&tglCPSCounts[8],v,__ATOMIC_RELAXED);
+    const auto ptr=*reinterpret_cast<volatile uint32_t *>(b+0x21C0);
+    __atomic_store_n(&tglCPSCounts[9],ptr,__ATOMIC_RELAXED);
+    const auto expected=__atomic_load_n(&tglCPSCounts[3],__ATOMIC_RELAXED);
+    __atomic_fetch_add(&tglCPSCounts[ptr==expected?10:11],1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&tglCPSCounts[(v&0x200)?6:7],1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&tglCPSCounts[5],1,__ATOMIC_RELAXED);
+   }
   }
   // Read only while the existing RCS submit wrapper owns forcewake.
   // These are resident hardware values, not the incoming context's state.
@@ -17589,9 +17605,9 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
   TGLSameTail::prepare(tglSameTailState,reinterpret_cast<uint64_t>(renderWakeOwner),
    reinterpret_cast<uint64_t>(streamer),tglCSBEngines[0].resets,read,force);
  } else if(tglSameTailEnabled && streamer==tglCSBEngines[0].streamer)tglSameTailState.previous={};
- if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,0);
+ if(__builtin_expect(tglDiagEnabled,0) && renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,0);
  FunctionCast(wrapTGLHostSubmit,callbackXE->orgTGLHostSubmit)(streamer,flags);
- if(renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,1);
+ if(__builtin_expect(tglDiagEnabled,0) && renderWakeOwner)tglSubmitHistoryRecord(renderWakeOwner,streamer,n,1);
  adlnQueueTraceSubmitFinish(queueTraceMask,renderWakeOwner);
  if(executionSlot!=UINT32_MAX) {
   tglExecutionSample(executionSlot+1,renderWakeOwner,1,1,reinterpret_cast<uintptr_t>(streamer),
@@ -17609,7 +17625,7 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
   // submit-only bracket; not a production PM policy. Subsequent submits stay
   // balanced. The original path is unchanged without the explicit argument.
   static uint32_t retained;
-  const bool keep=checkKernelArgument("-wex-tgl-hold-render-wake") &&
+  const bool keep=__builtin_expect(tglHoldRenderWake,0) &&
    __atomic_exchange_n(&retained,1U,__ATOMIC_RELAXED)==0;
   if (keep) IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderWakeLifetimeTrial",309,32);
   else tglCSBForceWake[0](renderWakeOwner,false,1);
