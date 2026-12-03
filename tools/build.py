@@ -18,7 +18,7 @@ def compile_targets(sdk, lilu, out, release):
   commands=[]
   for source in sources:
    obj=out/name/(source.stem+'.o');cmd=base+['-DPRODUCT_NAME='+name,'-DMODULE_VERSION='+version]
-   if name=='WhateverXe':
+   if name=='XePlus':
     # Preserve the known WEG/Lilu kernel C++ ABI. A modern deployment target
     # introduces DriverKit vtable slots and userspace stack/fortify imports.
     cmd=[x for x in cmd if x not in ['-mkernel','-mmacosx-version-min=10.15']]
