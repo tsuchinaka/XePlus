@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.1
+
+Initial XePlus release (based on WhateverXe 0.8.7). Use with XePlus-Graphics 0.0.1.
+
+### Added
+
+- Renamed the OpenCore plugin bundle to `XePlus.kext` (`com.tsuchinaka.XePlus`, `0.0.1`) while preserving the `org.b00t0x.AppleIntelTGLCompat` provider ABI (`0.5.0`) for AuxKC payloads.
+- Tiger Lake-U UHD G4 (`8086:9A78`) caps: 6-bank URB (`384 KiB`), `2880 KiB` L3 cache, and real hardware `GEN6_RP_STATE_CAP` (`100-1250 MHz`).
+- Opt-in power profile (`-wex-pmg4`), live C-state toggle (`debug.xepm.cst`), non-root telemetry (`debug.xepm.sensors` + `tools/xe_sensors.py`), dynamic GT floor (`debug.xepm.gpu_min_mhz`), and `TGLFenceKick` completion stall fix (`#130`).
+- Optional `framebuffer-unifiedmem` working-set override for Metal.
+- TGL stability fixes: CSB12 benign same-context repeat skip (`#213`/`#262`), bounded 50 ms `TGLContextTeardownBarrier` (`#62`/`#137`, opt-out `-wex-no-teardown-drain`), opt-in `-wex-noccs` (`#200`/`#163`), post-wake GSYNC re-apply (`#267`), and Safari `WebKit.GPU` allowlist (`#277`).
+- Global submit and IRQ hot-path optimizations: opt-in `-wex-diag` for per-submit diagnostic MMIO telemetry, `TGLGSYNC` steady-state fast path, cached `-wex-tgl-hold-render-wake`, and `alignas(64)` counter isolation in `kern_xepm`.
+
 ## 0.8.7
 
 Use with WhateverXe Graphics 0.4.6.

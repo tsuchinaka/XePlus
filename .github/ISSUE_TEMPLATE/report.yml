@@ -1,18 +1,18 @@
 name: Bug report or feature request
-description: Report a WhateverXe issue or request a change.
+description: Report an XePlus issue or request a change.
 body:
   - type: checkboxes
     id: pre-submission-check
     attributes:
       label: Pre-submission check
       options:
-        - label: I have successfully installed and booted this version of macOS with neither WhateverXe nor WhateverXe Graphics installed.
+        - label: I have successfully installed and booted this version of macOS with neither XePlus nor XePlus-Graphics installed.
           required: true
   - type: input
     id: cpu
     attributes:
       label: CPU model
-      placeholder: e.g. Intel Core i7-1165G7
+      placeholder: e.g. Intel Core i3-1115G4
     validations:
       required: true
   - type: input
@@ -20,23 +20,23 @@ body:
     attributes:
       label: macOS version
       description: Include the build number if available.
-      placeholder: e.g. macOS 26.7.2 (25G332)
+      placeholder: e.g. macOS 15.8.3 (24H241)
     validations:
       required: true
   - type: input
     id: wex-version
     attributes:
-      label: WhateverXe version
+      label: XePlus version
       description: For a custom build, provide its commit hash.
-      placeholder: e.g. 0.7.0
+      placeholder: e.g. 0.0.1
     validations:
       required: true
   - type: input
     id: graphics-version
     attributes:
-      label: WhateverXe Graphics version
+      label: XePlus-Graphics version
       description: For a custom build, provide its version and source commit hash.
-      placeholder: e.g. 0.4.0
+      placeholder: e.g. 0.0.1
     validations:
       required: true
   - type: input

@@ -33,8 +33,9 @@ class CompatVersionTests(unittest.TestCase):
             self.validate('0.4.0', '0.4.0')
 
     def test_efi_only_plugin_is_not_an_auxkc_dependency(self):
-        with self.assertRaisesRegex(ValueError, 'EFI-only WEX'):
-            self.validate('0.8.0', '0.5.0', {'org.b00t0x.WhateverXe': '0.8.0'})
+        for ident in ('org.b00t0x.WhateverXe', 'com.tsuchinaka.XePlus'):
+            with self.assertRaisesRegex(ValueError, 'EFI-only WEX'):
+                self.validate('0.8.0', '0.5.0', {ident: '0.0.1'})
 
 
 if __name__ == '__main__':

@@ -2,9 +2,9 @@
 
 # XePlus
 
-A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7`) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
+A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7` base, released as **XePlus `0.0.1`**) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (`0.0.1`), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
 
-> **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The built kext keeps the `WhateverXe.kext` / `org.b00t0x.WhateverXe` name so it drops cleanly into OpenCore and works with upstream Graphics payloads.
+> **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The OpenCore kext builds as `XePlus.kext` (`com.tsuchinaka.XePlus`, `0.0.1`), while keeping the `org.b00t0x.AppleIntelTGLCompat` provider ABI (`0.5.0`) so signed Graphics payloads continue working cleanly in AuxKC.
 
 [CHANGELOG](CHANGELOG.md)
 
@@ -32,7 +32,7 @@ All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless 
 
 ## Install
 
-1. Add **Lilu 1.7.2+**, `WhateverXe.kext` (after Lilu), [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor/releases/latest), and `AMFIAnchorInjector.kext` to OpenCore. Do not load WhateverGreen alongside it.
+1. Add **Lilu 1.7.2+**, `XePlus.kext` (after Lilu), [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor/releases/latest), and `AMFIAnchorInjector.kext` to OpenCore. Do not load WhateverGreen or WhateverXe alongside it.
 2. Set `csr-active-config` to `03080000` (`0x803`).
 3. Add required `boot-args`:
    ```text
@@ -40,7 +40,7 @@ All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless 
    ```
    Optional on HP 240 G8 / Tiger Lake laptops: `-wex-tgl-edp-keep` (keeps firmware eDP mode if the internal screen goes black at boot), `-wex-pmg4` (power profile), `-wex-no-edp` (desktops/mini PCs with no internal panel).
 4. Set **DVMT Pre-Allocated** to `96MB` in BIOS. If locked at `60MB`, add `-igfxdvmt` and set `framebuffer-patch-enable = 01000000` and `framebuffer-stolenmem = 0000C003` on `IGPU`.
-5. Boot macOS, install the matching [WhateverXe-Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases) / [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) package, and reboot.
+5. Boot macOS, install the matching [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics/releases) (`0.0.1`) package, and reboot.
 
 Supported macOS versions follow upstream `0.8.7`: Big Sur (`11.7.11`), Monterey (`12.7.6`), Ventura (`13.7.8`), Sonoma (`14.8.9`), Sequoia (`15.8.x`), and Tahoe (`26.7+`). See [docs/device-selection.md](docs/device-selection.md) for PCI IDs.
 

@@ -42,8 +42,9 @@ def check(path):
     info = plistlib.loads(path.read_bytes())
     if info['CFBundleIdentifier'] != 'org.b00t0x.AppleIntelTGLCompat':
         raise ValueError('wrong Compat bundle identifier')
-    if 'org.b00t0x.WhateverXe' in info.get('OSBundleLibraries', {}):
-        raise ValueError('Compat must not require EFI-only WEX when building AuxKC')
+    libs = info.get('OSBundleLibraries', {})
+    if 'org.b00t0x.WhateverXe' in libs or 'com.tsuchinaka.XePlus' in libs:
+        raise ValueError('Compat must not require EFI-only WEX/XePlus when building AuxKC')
     # Existing Graphics framebuffer payloads request this ABI independently of
     # the provider's release version. Changing it requires coordinated clients.
     required = (0, 5, 0)
