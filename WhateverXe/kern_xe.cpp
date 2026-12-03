@@ -12252,6 +12252,146 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
 }
 
 
+// Keep these guarded accelerator installers out-of-line so processTGLAccelerator
+// stays comfortably within check_boot_stack's -O0 DEBUG stack budget.
+__attribute__((noinline)) static void tglInstallG4CapsPatches(
+	KernelPatcher &patcher, KernelPatcher::KextInfo *currentGraphics,
+	size_t index, mach_vm_address_t address, size_t size,
+	bool g4URB, bool urbReady, const XELP::RPCaps &rpCaps, bool rpCapsReady) {
+	// G4 (9A78) has 6 L3 banks (2880 KiB at 480 KiB/bank), not the donor's
+	// hardcoded 8-bank 3840 KiB (0xF00) in initHardwareCaps (hwInfo+0x50).
+	if (g4URB && urbReady) {
+		static const uint8_t l3Find[] {0xC7,0x83,0x60,0x11,0x00,0x00,0x00,0x0F,0x00,0x00};
+		static const uint8_t l3Replace[] {0xC7,0x83,0x60,0x11,0x00,0x00,
+			static_cast<uint8_t>(XELP::G4Caps::l3CacheKiB & 0xFFU),
+			static_cast<uint8_t>((XELP::G4Caps::l3CacheKiB >> 8) & 0xFFU),0x00,0x00};
+		auto initCaps=patcher.solveSymbol<mach_vm_address_t>(index,
+			"__ZN16IntelAccelerator16initHardwareCapsEv",address,size);
+		auto l3Site=reinterpret_cast<uint8_t *>(address+0x2A752);
+		bool g4L3CacheReady=initCaps==address+0x2A666 && size>0x2A75C &&
+			!memcmp(l3Site,l3Find,sizeof(l3Find));
+		patcher.clearError();
+		if (g4L3CacheReady) {
+			KernelPatcher::LookupPatch patch {currentGraphics,l3Find,l3Replace,sizeof(l3Find),1};
+			patcher.applyLookupPatch(&patch,l3Site,sizeof(l3Find)+1);
+			g4L3CacheReady=patcher.getError()==KernelPatcher::Error::NoError &&
+				!memcmp(l3Site,l3Replace,sizeof(l3Find));
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLG4L3CacheSizeReady",g4L3CacheReady);
+		patcher.clearError();
+	}
+	// getGPUInfo hardcodes fMaxFrequencyInMhz=1000 / fMinFrequencyInMhz=450
+	// (hwInfo+0x40/+0x44). On G4, publish the hardware GEN6_RP_STATE_CAP
+	// range read from 0x145998 (e.g. 1250/100 MHz) so telemetry/clients
+	// observe the real RP0/RPn envelope.
+	if (g4URB && urbReady && rpCapsReady) {
+		static const uint8_t freqFind[] {0x48,0xB8,0xE8,0x03,0x00,0x00,0xC2,0x01,0x00,0x00};
+		uint8_t freqReplace[] {0x48,0xB8,
+			static_cast<uint8_t>(rpCaps.maxMHz & 0xFFU),
+			static_cast<uint8_t>((rpCaps.maxMHz >> 8) & 0xFFU),0x00,0x00,
+			static_cast<uint8_t>(rpCaps.minMHz & 0xFFU),
+			static_cast<uint8_t>((rpCaps.minMHz >> 8) & 0xFFU),0x00,0x00};
+		auto freqSite=reinterpret_cast<uint8_t *>(address+0x286DE);
+		bool g4FreqCapsReady=size>0x286E8 && !memcmp(freqSite,freqFind,sizeof(freqFind));
+		patcher.clearError();
+		if (g4FreqCapsReady) {
+			KernelPatcher::LookupPatch patch {currentGraphics,freqFind,freqReplace,sizeof(freqFind),1};
+			patcher.applyLookupPatch(&patch,freqSite,sizeof(freqFind)+1);
+			g4FreqCapsReady=patcher.getError()==KernelPatcher::Error::NoError &&
+				!memcmp(freqSite,freqReplace,sizeof(freqFind));
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLG4FreqCapsReady",g4FreqCapsReady);
+		patcher.clearError();
+	}
+}
+
+__attribute__((noinline)) static void tglInstallStabilityAndFencePatches(
+	KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size,
+	void (*ctxWrap)(void *), mach_vm_address_t &orgCtxFree,
+	void (*taskWrap)(void *), mach_vm_address_t &orgTaskFree) {
+	// Opt-in (-wex-pmg4) IOAccelFenceMachine missed flush-notify re-check (#130):
+	// eliminates 100-125 ms Metal/Vulkan/WebGL command-buffer completion spikes
+	// when PIPE_CONTROL Notify beats the GPU stamp write to CPU-visible RAM.
+	if (checkKernelArgument("-wex-pmg4") && size > 0x3AF80) {
+		static const uint8_t fnPrologue[] {0x55,0x48,0x89,0xE5,0x53,0x48,0x83,0xE4,0xC0,0x48,0x81,0xEC,0x80,0x00,0x00,0x00};
+		static const uint8_t csAccelLd[]  {0x48,0x8B,0x7F,0x10};
+		static const uint8_t evSrcCall[]  {0x48,0x8B,0x7B,0x60,0x48,0x8B,0x07,0x31,0xF6,0x31,0xD2,0x31,0xC9,0xFF,0x90,0xE0,0x01,0x00,0x00};
+		static const uint8_t ringIdxSt[]  {0x49,0x89,0x84,0x24,0xD8,0x15,0x00,0x00};
+		const auto fnSec=patcher.solveSymbol<mach_vm_address_t>(
+			index,"__ZN26IGHardwareCommandStreamer535handleFlushNotifyInterruptSecondaryEP22IOInterruptEventSourcei",address,size);
+		patcher.clearError();
+		bool fenceKickReady=false;
+		if (fnSec==address+0x39DFC &&
+		    !memcmp(reinterpret_cast<const void *>(address+0x39DFC),fnPrologue,sizeof(fnPrologue)) &&
+		    !memcmp(reinterpret_cast<const void *>(address+0x39E1E),csAccelLd,sizeof(csAccelLd)) &&
+		    !memcmp(reinterpret_cast<const void *>(address+0x3AF68),evSrcCall,sizeof(evSrcCall)) &&
+		    !memcmp(reinterpret_cast<const void *>(address+0x2AD1F),ringIdxSt,sizeof(ringIdxSt))) {
+			if (!tglFenceKickCall)
+				tglFenceKickCall=thread_call_allocate(tglFenceKickWorker,nullptr);
+			if (tglFenceKickCall) {
+				tglOrigFlushNotifySecondary=patcher.routeFunction(
+					fnSec,reinterpret_cast<mach_vm_address_t>(tglHandleFlushNotifySecondary),true);
+				fenceKickReady=tglOrigFlushNotifySecondary!=0 &&
+					patcher.getError()==KernelPatcher::Error::NoError;
+				patcher.clearError();
+			}
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLFenceKickReady",fenceKickReady);
+		patcher.clearError();
+	}
+	// Gen12 context/task teardown drain barrier (#62 / #137): prevents WebRTC/media
+	// teardown GPU reset loops when post-sync writes are still in flight.
+	if (!checkKernelArgument("-wex-no-teardown-drain")) {
+		bool teardownReady=false;
+		const auto vtSched=patcher.solveSymbol<mach_vm_address_t>(index,"__ZTV12IGScheduler5",address,size);
+		const auto fnGpuIdle=patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK12IGScheduler59isGpuIdleEv",address,size);
+		const auto fnCtxIdle=patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK12IGScheduler513isContextIdleEPK17IGHardwareContext",address,size);
+		patcher.clearError();
+		if (vtSched && fnGpuIdle && fnCtxIdle) {
+			const auto *vt=reinterpret_cast<const mach_vm_address_t *>(vtSched+0x10);
+			if (vt[TGLContextTeardown::kIsGpuIdleSlot]==fnGpuIdle &&
+			    vt[TGLContextTeardown::kIsContextIdleSlot]==fnCtxIdle) {
+				KernelPatcher::RouteRequest tdRoutes[] {
+					{"__ZN17IGHardwareContext4freeEv",ctxWrap,orgCtxFree},
+					{"__ZN11IGAccelTask4freeEv",taskWrap,orgTaskFree},
+				};
+				teardownReady=patcher.routeMultiple(index,tdRoutes,arrsize(tdRoutes),address,size) &&
+					patcher.getError()==KernelPatcher::Error::NoError;
+				patcher.clearError();
+			}
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLContextTeardownBarrierReady",teardownReady);
+		if (teardownReady) {
+			if (auto *live=OSSerializer::forTarget(nullptr,tglContextTeardownSerialize)) {
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLContextTeardownBarrierLive",live);
+				live->release();
+			}
+		}
+		patcher.clearError();
+	}
+	// Opt-in (-wex-noccs) Intel TGL PRM Vol 14 "SVSM: Dual Context - Invalidate hang"
+	// workaround (#200 / #163): clears EnableMultiContext (bit 33 of accel+0x1190) so
+	// Metal compute executes on RCS instead of running CCS in parallel with RCS.
+	if (checkKernelArgument("-wex-noccs") && size > 0x274B8) {
+		static const uint8_t ccsFind[] {
+			0x21,0xD8,0x48,0xC1,0xE0,0x21,0x48,0xB9,
+			0xFF,0xFF,0xFF,0xFF,0xFD,0xFF,0xFF,0xFF
+		};
+		static const uint8_t ccsRepl[] {0x31,0xC0}; // xor eax, eax
+		bool noCcsReady=false;
+		auto *site=reinterpret_cast<uint8_t *>(address+0x27499);
+		if (!memcmp(site,ccsFind,sizeof(ccsFind))) {
+			if (MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)==KERN_SUCCESS) {
+				memcpy(site,ccsRepl,sizeof(ccsRepl));
+				MachInfo::setKernelWriting(false,KernelPatcher::kernelWriteLock);
+				noCcsReady=!memcmp(site,ccsRepl,sizeof(ccsRepl));
+			}
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLNoCCSReady",noCcsReady);
+		patcher.clearError();
+	}
+}
+
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
  // Framebuffer-only mode must never enter the donor accelerator probe.
@@ -12348,8 +12488,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// r135: TGL B0 object-preemption topology corruption (Vol14 UP3 p53).
 			// One native immediate feeds both CS_DEBUG_MODE1 and CS_CHICKEN1.
 			// Keep its write mask and compute-preemption fields; clear only bit0.
-			const uint8_t objectPreemptFind[] {0xBA,0x01,0x00,0x01,0x00,0x89,0x90,0xEC,0x20,0x00,0x00};
-			const uint8_t objectPreemptReplace[] {0xBA,0x00,0x00,0x01,0x00,0x89,0x90,0xEC,0x20,0x00,0x00};
+			static const uint8_t objectPreemptFind[] {0xBA,0x01,0x00,0x01,0x00,0x89,0x90,0xEC,0x20,0x00,0x00};
+			static const uint8_t objectPreemptReplace[] {0xBA,0x00,0x00,0x01,0x00,0x89,0x90,0xEC,0x20,0x00,0x00};
 			auto objectPreemptSite=reinterpret_cast<uint8_t *>(address+0x2516C);
 			bool objectPreemptOK=skuReady && size>0x251A1 &&
 				patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator19startGraphicsEngineEv",address,size)==address+0x25100 &&
@@ -12363,8 +12503,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// r144: contexts can restore 2580 bit0 to1 (42/97 resident receipts).
 			// Select the global20EC bit0, which r135 clears and all97 receipts retain.
 			// Vol14 UP3 p53: object_preempt_en=20E0[14]?2580[0]:20EC[0].
-			const uint8_t objectSelectorFind[] {0xC7,0x80,0xE0,0x20,0,0,0,0x40,0,0x40};
-			const uint8_t objectSelectorReplace[] {0xC7,0x80,0xE0,0x20,0,0,0,0,0,0x40};
+			static const uint8_t objectSelectorFind[] {0xC7,0x80,0xE0,0x20,0,0,0,0x40,0,0x40};
+			static const uint8_t objectSelectorReplace[] {0xC7,0x80,0xE0,0x20,0,0,0,0,0,0x40};
 			auto selectorSite=reinterpret_cast<uint8_t *>(address+0x25189);
 			bool selectorOK=objectPreemptOK && !memcmp(selectorSite,objectSelectorFind,sizeof(objectSelectorFind));
 			patcher.clearError();
@@ -12377,8 +12517,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// Write20EC with mask bits1:0 (bit1 on, bit0 off), then restore EDX
 			// to r135's10000 before it also feeds2580. Do not alter compute mode.
 			// The replaced MMIO read was overwritten by the following MOV immediate.
-			const uint8_t ffDopFind[] {0x8B,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x89,0x90,0xEC,0x20,0,0};
-			const uint8_t ffDopReplace[] {0xBA,2,0,3,0,0x89,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x90};
+			static const uint8_t ffDopFind[] {0x8B,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x89,0x90,0xEC,0x20,0,0};
+			static const uint8_t ffDopReplace[] {0xBA,2,0,3,0,0x89,0x90,0xEC,0x20,0,0,0xBA,0,0,1,0,0x90};
 			auto ffDopSite=reinterpret_cast<uint8_t *>(address+0x25166);
 			bool ffDopOK=selectorOK && !memcmp(ffDopSite,ffDopFind,sizeof(ffDopFind));
 			patcher.clearError();
@@ -12391,8 +12531,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// Wa1608008084 programs TDS128 | GS224 with all other fields zero.
 			// Replace the conditional RMW as a whole, including its obsolete WA gate.
 			// Context restores receive the same value in the native-owned batch.
-			const uint8_t ffModeFind[] {0x0F,0xBA,0x63,0x18,0x1A,0x73,0x0A,0x81,0x88,0x04,0x66,0,0,0,0,4,0};
-			const uint8_t ffModeReplace[] {0xC7,0x80,0x04,0x66,0,0,0,0,4,0xE0,0x90,0x90,0x90,0x90,0x90,0x90,0x90};
+			static const uint8_t ffModeFind[] {0x0F,0xBA,0x63,0x18,0x1A,0x73,0x0A,0x81,0x88,0x04,0x66,0,0,0,0,4,0};
+			static const uint8_t ffModeReplace[] {0xC7,0x80,0x04,0x66,0,0,0,0,4,0xE0,0x90,0x90,0x90,0x90,0x90,0x90,0x90};
 			auto ffModeSite=reinterpret_cast<uint8_t *>(address+0x2561C);
 			bool ffModeOK=ffDopOK && size>0x25637 && !memcmp(ffModeSite,ffModeFind,sizeof(ffModeFind));
 			patcher.clearError();
@@ -12441,132 +12581,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				urbReady=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(urbSite,urbReplacement,sizeof(urbFind));
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLURBBankTopologyReady",urbReady);
-			// G4 (9A78) has 6 L3 banks (2880 KiB at 480 KiB/bank), not the donor's
-			// hardcoded 8-bank 3840 KiB (0xF00) in initHardwareCaps (hwInfo+0x50).
-			if (g4URB && urbReady) {
-				static const uint8_t l3Find[] {0xC7,0x83,0x60,0x11,0x00,0x00,0x00,0x0F,0x00,0x00};
-				static const uint8_t l3Replace[] {0xC7,0x83,0x60,0x11,0x00,0x00,
-					static_cast<uint8_t>(XELP::G4Caps::l3CacheKiB & 0xFFU),
-					static_cast<uint8_t>((XELP::G4Caps::l3CacheKiB >> 8) & 0xFFU),0x00,0x00};
-				auto initCaps=patcher.solveSymbol<mach_vm_address_t>(index,
-					"__ZN16IntelAccelerator16initHardwareCapsEv",address,size);
-				auto l3Site=reinterpret_cast<uint8_t *>(address+0x2A752);
-				bool g4L3CacheReady=initCaps==address+0x2A666 && size>0x2A75C &&
-					!memcmp(l3Site,l3Find,sizeof(l3Find));
-				patcher.clearError();
-				if (g4L3CacheReady) {
-					KernelPatcher::LookupPatch patch {currentGraphics,l3Find,l3Replace,sizeof(l3Find),1};
-					patcher.applyLookupPatch(&patch,l3Site,sizeof(l3Find)+1);
-					g4L3CacheReady=patcher.getError()==KernelPatcher::Error::NoError &&
-						!memcmp(l3Site,l3Replace,sizeof(l3Find));
-				}
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLG4L3CacheSizeReady",g4L3CacheReady);
-				patcher.clearError();
-			}
-			// getGPUInfo hardcodes fMaxFrequencyInMhz=1000 / fMinFrequencyInMhz=450
-			// (hwInfo+0x40/+0x44). On G4, publish the hardware GEN6_RP_STATE_CAP
-			// range read from 0x145998 (e.g. 1250/100 MHz) so telemetry/clients
-			// observe the real RP0/RPn envelope.
-			if (g4URB && urbReady && tglG4RPCapsReady) {
-				static const uint8_t freqFind[] {0x48,0xB8,0xE8,0x03,0x00,0x00,0xC2,0x01,0x00,0x00};
-				uint8_t freqReplace[] {0x48,0xB8,
-					static_cast<uint8_t>(tglG4RPCaps.maxMHz & 0xFFU),
-					static_cast<uint8_t>((tglG4RPCaps.maxMHz >> 8) & 0xFFU),0x00,0x00,
-					static_cast<uint8_t>(tglG4RPCaps.minMHz & 0xFFU),
-					static_cast<uint8_t>((tglG4RPCaps.minMHz >> 8) & 0xFFU),0x00,0x00};
-				auto freqSite=reinterpret_cast<uint8_t *>(address+0x286DE);
-				bool g4FreqCapsReady=size>0x286E8 && !memcmp(freqSite,freqFind,sizeof(freqFind));
-				patcher.clearError();
-				if (g4FreqCapsReady) {
-					KernelPatcher::LookupPatch patch {currentGraphics,freqFind,freqReplace,sizeof(freqFind),1};
-					patcher.applyLookupPatch(&patch,freqSite,sizeof(freqFind)+1);
-					g4FreqCapsReady=patcher.getError()==KernelPatcher::Error::NoError &&
-						!memcmp(freqSite,freqReplace,sizeof(freqFind));
-				}
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLG4FreqCapsReady",g4FreqCapsReady);
-				patcher.clearError();
-			}
-			// Opt-in (-wex-pmg4) IOAccelFenceMachine missed flush-notify re-check (#130):
-			// eliminates 100-125 ms Metal/Vulkan/WebGL command-buffer completion spikes
-			// when PIPE_CONTROL Notify beats the GPU stamp write to CPU-visible RAM.
-			if (checkKernelArgument("-wex-pmg4") && size > 0x3AF80) {
-				static const uint8_t fnPrologue[] {0x55,0x48,0x89,0xE5,0x53,0x48,0x83,0xE4,0xC0,0x48,0x81,0xEC,0x80,0x00,0x00,0x00};
-				static const uint8_t csAccelLd[]  {0x48,0x8B,0x7F,0x10};
-				static const uint8_t evSrcCall[]  {0x48,0x8B,0x7B,0x60,0x48,0x8B,0x07,0x31,0xF6,0x31,0xD2,0x31,0xC9,0xFF,0x90,0xE0,0x01,0x00,0x00};
-				static const uint8_t ringIdxSt[]  {0x49,0x89,0x84,0x24,0xD8,0x15,0x00,0x00};
-				const auto fnSec=patcher.solveSymbol<mach_vm_address_t>(
-					index,"__ZN26IGHardwareCommandStreamer535handleFlushNotifyInterruptSecondaryEP22IOInterruptEventSourcei",address,size);
-				patcher.clearError();
-				bool fenceKickReady=false;
-				if (fnSec==address+0x39DFC &&
-				    !memcmp(reinterpret_cast<const void *>(address+0x39DFC),fnPrologue,sizeof(fnPrologue)) &&
-				    !memcmp(reinterpret_cast<const void *>(address+0x39E1E),csAccelLd,sizeof(csAccelLd)) &&
-				    !memcmp(reinterpret_cast<const void *>(address+0x3AF68),evSrcCall,sizeof(evSrcCall)) &&
-				    !memcmp(reinterpret_cast<const void *>(address+0x2AD1F),ringIdxSt,sizeof(ringIdxSt))) {
-					if (!tglFenceKickCall)
-						tglFenceKickCall=thread_call_allocate(tglFenceKickWorker,nullptr);
-					if (tglFenceKickCall) {
-						tglOrigFlushNotifySecondary=patcher.routeFunction(
-							fnSec,reinterpret_cast<mach_vm_address_t>(tglHandleFlushNotifySecondary),true);
-						fenceKickReady=tglOrigFlushNotifySecondary!=0 &&
-							patcher.getError()==KernelPatcher::Error::NoError;
-						patcher.clearError();
-					}
-				}
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLFenceKickReady",fenceKickReady);
-				patcher.clearError();
-			}
-			// Gen12 context/task teardown drain barrier (#62 / #137): prevents WebRTC/media
-			// teardown GPU reset loops when post-sync writes are still in flight.
-			if (!checkKernelArgument("-wex-no-teardown-drain")) {
-				bool teardownReady=false;
-				const auto vtSched=patcher.solveSymbol<mach_vm_address_t>(index,"__ZTV12IGScheduler5",address,size);
-				const auto fnGpuIdle=patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK12IGScheduler59isGpuIdleEv",address,size);
-				const auto fnCtxIdle=patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK12IGScheduler513isContextIdleEPK17IGHardwareContext",address,size);
-				patcher.clearError();
-				if (vtSched && fnGpuIdle && fnCtxIdle) {
-					const auto *vt=reinterpret_cast<const mach_vm_address_t *>(vtSched+0x10);
-					if (vt[TGLContextTeardown::kIsGpuIdleSlot]==fnGpuIdle &&
-					    vt[TGLContextTeardown::kIsContextIdleSlot]==fnCtxIdle) {
-						KernelPatcher::RouteRequest tdRoutes[] {
-							{"__ZN17IGHardwareContext4freeEv",wrapTGLContextFree,orgTGLContextFree},
-							{"__ZN11IGAccelTask4freeEv",wrapTGLTaskFree,orgTGLTaskFree},
-						};
-						teardownReady=patcher.routeMultiple(index,tdRoutes,arrsize(tdRoutes),address,size) &&
-							patcher.getError()==KernelPatcher::Error::NoError;
-						patcher.clearError();
-					}
-				}
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLContextTeardownBarrierReady",teardownReady);
-				if (teardownReady) {
-					if (auto *live=OSSerializer::forTarget(nullptr,tglContextTeardownSerialize)) {
-						IORegistryEntry::getRegistryRoot()->setProperty("TGLContextTeardownBarrierLive",live);
-						live->release();
-					}
-				}
-				patcher.clearError();
-			}
-			// Opt-in (-wex-noccs) Intel TGL PRM Vol 14 "SVSM: Dual Context - Invalidate hang"
-			// workaround (#200 / #163): clears EnableMultiContext (bit 33 of accel+0x1190) so
-			// Metal compute executes on RCS instead of running CCS in parallel with RCS.
-			if (checkKernelArgument("-wex-noccs") && size > 0x274B8) {
-				static const uint8_t ccsFind[] {
-					0x21,0xD8,0x48,0xC1,0xE0,0x21,0x48,0xB9,
-					0xFF,0xFF,0xFF,0xFF,0xFD,0xFF,0xFF,0xFF
-				};
-				static const uint8_t ccsRepl[] {0x31,0xC0}; // xor eax, eax
-				bool noCcsReady=false;
-				auto *site=reinterpret_cast<uint8_t *>(address+0x27499);
-				if (!memcmp(site,ccsFind,sizeof(ccsFind))) {
-					if (MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)==KERN_SUCCESS) {
-						memcpy(site,ccsRepl,sizeof(ccsRepl));
-						MachInfo::setKernelWriting(false,KernelPatcher::kernelWriteLock);
-						noCcsReady=!memcmp(site,ccsRepl,sizeof(ccsRepl));
-					}
-				}
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLNoCCSReady",noCcsReady);
-				patcher.clearError();
-			}
+			tglInstallG4CapsPatches(patcher,currentGraphics,index,address,size,g4URB,urbReady,tglG4RPCaps,tglG4RPCapsReady);
+			tglInstallStabilityAndFencePatches(
+				patcher,index,address,size,
+				wrapTGLContextFree,orgTGLContextFree,
+				wrapTGLTaskFree,orgTGLTaskFree);
             // getGPUInfo enumerates physical engines from 0x9140. Keep its mask
             // and descriptors. Select that same engine for the startup context
             // and for each media client's ring before native FIFO allocation.
