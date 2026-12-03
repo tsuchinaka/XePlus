@@ -6,7 +6,7 @@ A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7`) paired wi
 
 > **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The built kext keeps the `WhateverXe.kext` / `org.b00t0x.WhateverXe` name so it drops cleanly into OpenCore and works with upstream Graphics payloads.
 
-[日本語 (upstream)](README_ja.md) · [CHANGELOG](CHANGELOG.md)
+[CHANGELOG](CHANGELOG.md)
 
 ## What's different from upstream
 
