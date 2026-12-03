@@ -17496,19 +17496,26 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
   if(tglGSYNCObserveReady && renderWakeOwner==tglHost.owner && streamer==tglCSBEngines[0].streamer) {
    // Initialize before the first native request at boot and once after any
    // wake/GT reset that increments the RCS CSB reset generation (issue #267).
-   // Skip per-submit MMIO verification once applied for the current reset
-   // generation unless -wex-diag is enabled.
+   // Also verify retention once every 256 RCS submits so if RC6/power-gating
+   // ever clears SCRATCH_LNCF2[2] without incrementing resets, it is caught
+   // and re-applied immediately instead of hitting a B0 Signature 801 hang.
    static uint64_t tglGSYNCAppliedReset {UINT64_MAX};
+   static uint32_t tglGSYNCSampleSeq {0};
    const uint64_t rcsResetGen = tglCSBEngines[0].resets;
    const bool initialize = TGLGSYNC::needsInitialize(
        tglGSYNCReady, n, tglHost.startingOwner == renderWakeOwner,
        rcsResetGen, tglGSYNCAppliedReset);
-   if (__builtin_expect(initialize || tglDiagEnabled, 0)) {
+   const uint32_t gsyncSeq = __atomic_fetch_add(&tglGSYNCSampleSeq, 1U, __ATOMIC_RELAXED);
+   if (__builtin_expect(initialize || tglDiagEnabled || !(gsyncSeq & 255U), 0)) {
     if(auto base=tglHostBase()) {
      const auto ack=*reinterpret_cast<volatile uint32_t *>(base+0xD84);
+     const bool awake = ack!=UINT32_MAX && (ack&2);
      auto read=[&](uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(base+reg);};
      auto write=[&](uint32_t reg,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+reg)=v;};
-     const auto r=TGLGSYNC::apply(true,ack!=UINT32_MAX && (ack&2),initialize,read,write);
+     auto r=TGLGSYNC::apply(true,awake,initialize,read,write);
+     if(r.status==TGLGSYNC::WriteInhibited && tglGSYNCReady && awake) {
+      r=TGLGSYNC::apply(true,awake,true,read,write);
+     }
      if(r.status==TGLGSYNC::AlreadyDisabled || r.status==TGLGSYNC::Applied)
       tglGSYNCAppliedReset=rcsResetGen;
      const auto ordinal=__atomic_fetch_add(tglGSYNCState+1,1ULL,__ATOMIC_RELAXED);
