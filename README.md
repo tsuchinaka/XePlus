@@ -21,6 +21,10 @@ All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless 
 - **Metal working-set override (`framebuffer-unifiedmem`, verified):** Optional `DeviceProperties` entry on `IGPU` (e.g. `000000c0` for `3072 MiB`), clamped to `[512 MiB, min(3584 MiB, RAM / 2)]`, raising `"VRAM,totalMB"` and `MTLDevice.recommendedMaxWorkingSetSize`.
 - **TGL-B0 RCS & post-wake GSYNC fixes (`#267`, verified on `9A78`, untested on `9A49`):** Enables the 5 Gen12/TGL-B0 workarounds on physical `9A78` and `9A49` rev `0x01` and tracks engine resets so `0xB0A0[2]` is re-applied once after sleep/wake or a GT reset.
 - **Safari `WebKit.GPU` allowlist (`#277`, verified):** Allows `CS` (from Graphics `0.4.6`) and `impostor_orig.dylib` (used by the optional Metal 14 / Vulkan shim in [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics)) inside the `WebKit.GPU` sandbox.
+- **TGL stability & media teardown fixes (`#213`/`#262`, `#62`/`#137`, `#200`/`#163`):**
+  - Skips benign Gen12 CSB12 duplicate same-context completion entries (`#213`/`#262`) instead of triggering a `CSB12-intake error=4` kernel panic while preserving `r103` raw-zero rejection.
+  - Adds a bounded 50 ms `TGLContextTeardownBarrier` (`IGHardwareContext::free` / `IGAccelTask::free`, vtable-verified against `IGScheduler5`, opt-out `-wex-no-teardown-drain`) to drain in-flight post-sync writes before freeing GPU contexts (`#62`/`#137`).
+  - Adds opt-in `-wex-noccs` (`TGLNoCCSReady`, byte-verified `EnableMultiContext` clear) to run Metal compute on RCS instead of racing CCS + RCS in parallel (`#200`/`#163`, Intel TGL PRM Vol 14 workaround).
 
 ## Install
 

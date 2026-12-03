@@ -123,6 +123,7 @@ void endTGLBootMode(void *path) {
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_aux_call.hpp"
+#include "kern_tgl_context_teardown.hpp"
 #include "kern_xelp_video_irq.hpp"
 #include "kern_xepm.hpp"
 
@@ -399,6 +400,47 @@ void XE::wrapTGLRecovery(void *channel) {
 		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
+}
+
+namespace {
+static TGLContextTeardown::Counters tglContextTeardownCounters {};
+static uint32_t tglCSBSameCtxSkips {};
+static bool tglContextTeardownSerialize(void *,void *,OSSerialize *serializer) {
+	uint32_t out[8] {62};
+	out[1]=__atomic_load_n(&tglContextTeardownCounters.contextFrees,__ATOMIC_RELAXED);
+	out[2]=__atomic_load_n(&tglContextTeardownCounters.contextWaits,__ATOMIC_RELAXED);
+	out[3]=__atomic_load_n(&tglContextTeardownCounters.contextDrained,__ATOMIC_RELAXED);
+	out[4]=__atomic_load_n(&tglContextTeardownCounters.taskFrees,__ATOMIC_RELAXED);
+	out[5]=__atomic_load_n(&tglContextTeardownCounters.taskWaits,__ATOMIC_RELAXED);
+	out[6]=__atomic_load_n(&tglContextTeardownCounters.taskDrained,__ATOMIC_RELAXED);
+	out[7]=__atomic_load_n(&tglCSBSameCtxSkips,__ATOMIC_RELAXED);
+	auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+	const bool ok=data->serialize(serializer);data->release();return ok;
+}
+}
+
+void XE::wrapTGLContextFree(void *context) {
+	if (context) {
+		auto *c=static_cast<uint8_t *>(context);
+		auto *owner=*reinterpret_cast<uint8_t **>(c+0x50);
+		if (owner) {
+			auto *scheduler=*reinterpret_cast<uint8_t **>(owner+0x1250);
+			TGLContextTeardown::drainContext(context,scheduler,tglContextTeardownCounters);
+		}
+	}
+	FunctionCast(wrapTGLContextFree,callbackXE->orgTGLContextFree)(context);
+}
+
+void XE::wrapTGLTaskFree(void *task) {
+	if (task) {
+		auto *t=static_cast<uint8_t *>(task);
+		auto *owner=*reinterpret_cast<uint8_t **>(t+0x10);
+		if (owner) {
+			auto *scheduler=*reinterpret_cast<uint8_t **>(owner+0x1250);
+			TGLContextTeardown::drainTask(task,scheduler,tglContextTeardownCounters);
+		}
+	}
+	FunctionCast(wrapTGLTaskFree,callbackXE->orgTGLTaskFree)(task);
 }
 
 // Native reset has already asserted its domain and saved the context here.
@@ -12469,6 +12511,57 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLFenceKickReady",fenceKickReady);
 				patcher.clearError();
 			}
+			// Gen12 context/task teardown drain barrier (#62 / #137): prevents WebRTC/media
+			// teardown GPU reset loops when post-sync writes are still in flight.
+			if (!checkKernelArgument("-wex-no-teardown-drain")) {
+				bool teardownReady=false;
+				const auto vtSched=patcher.solveSymbol<mach_vm_address_t>(index,"__ZTV12IGScheduler5",address,size);
+				const auto fnGpuIdle=patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK12IGScheduler59isGpuIdleEv",address,size);
+				const auto fnCtxIdle=patcher.solveSymbol<mach_vm_address_t>(index,"__ZNK12IGScheduler513isContextIdleEPK17IGHardwareContext",address,size);
+				patcher.clearError();
+				if (vtSched && fnGpuIdle && fnCtxIdle) {
+					const auto *vt=reinterpret_cast<const mach_vm_address_t *>(vtSched+0x10);
+					if (vt[TGLContextTeardown::kIsGpuIdleSlot]==fnGpuIdle &&
+					    vt[TGLContextTeardown::kIsContextIdleSlot]==fnCtxIdle) {
+						KernelPatcher::RouteRequest tdRoutes[] {
+							{"__ZN17IGHardwareContext4freeEv",wrapTGLContextFree,orgTGLContextFree},
+							{"__ZN11IGAccelTask4freeEv",wrapTGLTaskFree,orgTGLTaskFree},
+						};
+						teardownReady=patcher.routeMultiple(index,tdRoutes,arrsize(tdRoutes),address,size) &&
+							patcher.getError()==KernelPatcher::Error::NoError;
+						patcher.clearError();
+					}
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLContextTeardownBarrierReady",teardownReady);
+				if (teardownReady) {
+					if (auto *live=OSSerializer::forTarget(nullptr,tglContextTeardownSerialize)) {
+						IORegistryEntry::getRegistryRoot()->setProperty("TGLContextTeardownBarrierLive",live);
+						live->release();
+					}
+				}
+				patcher.clearError();
+			}
+			// Opt-in (-wex-noccs) Intel TGL PRM Vol 14 "SVSM: Dual Context - Invalidate hang"
+			// workaround (#200 / #163): clears EnableMultiContext (bit 33 of accel+0x1190) so
+			// Metal compute executes on RCS instead of running CCS in parallel with RCS.
+			if (checkKernelArgument("-wex-noccs") && size > 0x274B8) {
+				static const uint8_t ccsFind[] {
+					0x21,0xD8,0x48,0xC1,0xE0,0x21,0x48,0xB9,
+					0xFF,0xFF,0xFF,0xFF,0xFD,0xFF,0xFF,0xFF
+				};
+				static const uint8_t ccsRepl[] {0x31,0xC0}; // xor eax, eax
+				bool noCcsReady=false;
+				auto *site=reinterpret_cast<uint8_t *>(address+0x27499);
+				if (!memcmp(site,ccsFind,sizeof(ccsFind))) {
+					if (MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)==KERN_SUCCESS) {
+						memcpy(site,ccsRepl,sizeof(ccsRepl));
+						MachInfo::setKernelWriting(false,KernelPatcher::kernelWriteLock);
+						noCcsReady=!memcmp(site,ccsRepl,sizeof(ccsRepl));
+					}
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLNoCCSReady",noCcsReady);
+				patcher.clearError();
+			}
             // getGPUInfo enumerates physical engines from 0x9140. Keep its mask
             // and descriptors. Select that same engine for the startup context
             // and for each media client's ring before native FIFO allocation.
@@ -16591,7 +16684,14 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    case TGLCSB::Handler::NewQueue: handler=1;break;
    case TGLCSB::Handler::ElementSwitch: handler=2;break;
    case TGLCSB::Handler::ActiveToIdle: handler=3;break;
-   default: return false;
+   default:
+    // #213 / #262: skip benign duplicate same-context completion entry instead of panicking.
+    if (TGLCSB::isBenignSameContextRepeat(event)) {
+     __atomic_fetch_add(&tglCSBSameCtxSkips,1U,__ATOMIC_RELAXED);
+     ++engine.consumed;
+     return true;
+    }
+    return false;
   }
   // Original validators still run inside handlers. No manufactured legacy
   // flags, forced bank promotion, or pretend completion for unsupported waits.

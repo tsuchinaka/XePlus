@@ -102,6 +102,16 @@ static void eventTests() {
 	check(2, 2, true, 0, Kind::NewQueueComplete, 63, 0);
 	// Captured r82 event3: keep an explicit invalid classification. No bypass.
 	assert(classify(0x0001000000010000ULL).kind == Kind::Invalid);
+	// #213 / #262: benign same-context repeat predicate accepts exact same-ctx detail=0 repeats
+	// while rejecting zero-raw, idle-to-idle, non-zero detail, or mismatched counters.
+	assert(isBenignSameContextRepeat(classify(0x0005000000050000ULL)));
+	assert(isBenignSameContextRepeat(classify(0x0001000000010000ULL)));
+	assert(!isBenignSameContextRepeat(classify(0x0005000100050000ULL))); // detail != 0
+	assert(!isBenignSameContextRepeat(classify(0x0005002000050000ULL))); // waitDetail != 0
+	assert(!isBenignSameContextRepeat(classify(0x03FF800003FF8000ULL))); // idle -> idle
+	assert(!isBenignSameContextRepeat(classify(0x0005000000050001ULL))); // newQueue=1 (LiteRestore)
+	assert(!isBenignSameContextRepeat(classify(0ULL)));                 // r103 raw-zero MUST stay rejected
+	assert(!isBenignSameContextRepeat(classify(Sentinel)));
 	for (unsigned detail = 6; detail <= 15; ++detail) {
 		check(1, 2, false, detail, Kind::Invalid);
 		check(1, idle, true, detail, Kind::Invalid);

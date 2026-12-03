@@ -126,6 +126,23 @@ inline bool nativeSemaphoreWait(const Event &event) {
 		(event.kind == Kind::ActiveToIdleWait || event.kind == Kind::ElementWait);
 }
 
+// WhateverXe #213 / #262: Gen12 hardware can emit a duplicate same-context,
+// same-counter completion entry (e.g. 0x0005000000050000) with newQueue=0,
+// detail=0, waitDetail=0 right before the real ActiveToIdleComplete entry.
+// Keep classify() strictly faithful to PRM cases 1..10 (Kind::Invalid), and
+// let the CSB consumer safely skip this benign repeat instead of panicking.
+inline bool isBenignSameContextRepeat(const Event &event) {
+	return event.kind == Kind::Invalid &&
+		event.raw != 0ULL &&
+		event.raw != Sentinel &&
+		!event.newQueue &&
+		!event.away.idle() &&
+		event.away.id != 0 &&
+		event.away == event.to &&
+		event.detail == 0 &&
+		event.waitDetail == 0;
+}
+
 inline Handler handlerFor(const Event &event) {
 	switch (event.kind) {
 		case Kind::IdleToActive: return Handler::IdleToActive;
