@@ -255,6 +255,40 @@ int main() {
 		assert(!XEPM::isValidGpuMinMhz(99));
 		assert(!XEPM::isValidGpuMinMhz(1251));
 	}
+	// 10. Non-root sensors decoding & broad hybrid P-core HWP scaling
+	{
+		static_assert(sizeof(XEPM::SensorSnapshot) == 56, "SensorSnapshot must stay 56 bytes");
+		assert(XEPM::decodeTjMaxC(0x00640000ULL) == 100);
+		assert(XEPM::decodeTjMaxC(0x00690000ULL) == 105);
+		assert(XEPM::decodeTjMaxC(0ULL) == 100); // fallback when invalid
+		int32_t tempC = 0;
+		assert(!XEPM::decodeThermalTempC(0x00280000ULL, 100, tempC)); // bit 31 invalid
+		assert(XEPM::decodeThermalTempC((1ULL << 31) | (40ULL << 16), 100, tempC) && tempC == 60);
+		assert(XEPM::raplEnergyUnitShift(0x000A0E03ULL) == 14U);
+		assert(XEPM::raplEnergyUnitShift(0ULL) == 0U);
+
+		// Uniform Tiger Lake CPU (isHybridPCore == false): strictly preserves max/desired
+		const uint64_t stockReq = (128ULL << 24) | (30ULL << 16) | (41ULL << 8) | 4ULL;
+		assert(XEPM::computeHybridHwpRequest(stockReq, -1, 64U, 50U, false) == stockReq);
+		assert(XEPM::computeHybridHwpRequest(stockReq, 160, 64U, 50U, false) ==
+		       ((160ULL << 24) | (30ULL << 16) | (41ULL << 8) | 4ULL));
+
+		// Broad support: hybrid P-core (e.g. RPL 5.0 GHz nominal=50, highestCap=64)
+		const uint64_t hybReq = (128ULL << 24) | (40ULL << 16) | (50ULL << 8) | 4ULL;
+		const uint64_t scaled = XEPM::computeHybridHwpRequest(hybReq, -1, 64U, 50U, true);
+		assert(((scaled >> 8) & 0xFFULL) == 64ULL);   // 50 * 64 / 50 = 64
+		assert(((scaled >> 16) & 0xFFULL) == 51ULL);  // round(40 * 64 / 50) = 51
+		assert(((scaled >> 24) & 0xFFULL) == 128ULL); // EPP preserved when -1
+		assert((scaled & 0xFFULL) == 4ULL);           // min preserved
+
+		// Broad host bridge & driverless D3 devices (ADL/RPL untested)
+		assert(XEPM::isTglHostBridge(0x8086, 0x9A04));
+		assert(XEPM::isTglHostBridge(0x8086, 0x4621));
+		assert(XEPM::isTglHostBridge(0x8086, 0xA706));
+		assert(XEPM::isDriverlessTglD3Device(0x8086, 0x9A03));
+		assert(XEPM::isDriverlessTglD3Device(0x8086, 0x461D));
+		assert(XEPM::isDriverlessTglD3Device(0x8086, 0xA71D));
+	}
 	return 0;
 }
 '''

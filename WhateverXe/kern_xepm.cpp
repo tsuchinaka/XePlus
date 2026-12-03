@@ -36,6 +36,13 @@ int gXpGpuMinMhz = 0;      // 0 = stock HostRPS, or 100..1250 MHz active floor
 int gXpFenceKick = 1;      // 1 = enabled under -wex-pmg4 (0 = live A/B off)
 int gXpFenceMisses = 0;    // flush-notify interrupts that saw no changed stamp
 int gXpFenceKicks = 0;     // delayed 200us re-checks that woke IOAccelFenceMachine
+int gXpCstActive = 1;      // 1 = C6/C8/C10 tuned table active, 0 = original XCPM table restored
+int gXpHybridCpu = 0;      // 1 on Intel hybrid P/E CPUs (ADL/RPL broad support, untested)
+uint32_t gXpGtFreqMhz = 0;
+bool gXpHasLeaf1A = false;
+uint32_t gXpNominalRatio = 0;
+XEPM::CStateEntry gXpCStateOrig[16] {};
+size_t gXpCStateOrigCount = 0;
 
 // RAPL / MCHBAR / Power Plane Policy state (safe read-only at boot, live-tunable via sysctl).
 uint32_t gXpRaplUnitShift = 0;
@@ -344,15 +351,27 @@ static void xpWrHwp(uint32_t arg) {
 	FunctionCast(xpWrHwp, gXpOrg)(arg);
 	if (!gXpHwp) return;
 	const int epp = gXpEpp;
-	if (epp < 0 || epp > 255) return;
+	const bool hybrid = (gXpHybridCpu != 0);
+	if (!hybrid && (epp < 0 || epp > 255)) return;
+	bool isHybridPCore = false;
+	uint32_t highestCap = 0;
+	if (hybrid && gXpHasLeaf1A) {
+		uint32_t a = 0, b = 0, c = 0, d = 0;
+		xpCpuid(0x1A, a, b, c, d);
+		if (((a >> 24) & 0xFFU) == 0x40U) {
+			isHybridPCore = true;
+			highestCap = static_cast<uint32_t>(xpRdmsr(XEPM::kMsrHwpCap) & 0xFFULL);
+		}
+	}
+	if (!isHybridPCore && (epp < 0 || epp > 255)) return;
 	const uint64_t cur = xpRdmsr(XEPM::kMsrHwpRequest);
-	if (cur & (1ULL << 42)) {
+	if (!isHybridPCore && (cur & (1ULL << 42))) {
 		const uint64_t pkg = xpRdmsr(XEPM::kMsrHwpRequestPkg);
 		const uint64_t nextPkg = XEPM::computeHwpRequest(pkg, epp);
 		if (nextPkg != pkg)
 			xpWrmsr(XEPM::kMsrHwpRequestPkg, nextPkg);
 	} else {
-		const uint64_t next = XEPM::computeHwpRequest(cur, epp);
+		const uint64_t next = XEPM::computeHybridHwpRequest(cur, epp, highestCap, gXpNominalRatio, isHybridPCore);
 		if (next != cur)
 			xpWrmsr(XEPM::kMsrHwpRequest, next);
 	}
@@ -436,8 +455,24 @@ static int xpSysctlFenceKick(struct sysctl_oid *, void *, int, struct sysctl_req
 
 static void xpTuneCStates() {
 	if (!gXpCStateTablePtr || !gXpMwaitEdx) return;
+	if (!__atomic_load_n(&gXpCstActive, __ATOMIC_RELAXED)) return;
 	XEPM::CStateEntry *tbl = *gXpCStateTablePtr;
 	if (!tbl) return;
+	if (gXpCStateOrigCount == 0) {
+		size_t n = 0;
+		for (; n < 16; ++n) {
+			if (!XEPM::isKnownXcpmCStateId(tbl[n].id)) {
+				n = 0;
+				break;
+			}
+			gXpCStateOrig[n] = tbl[n];
+			if (tbl[n].id == 100 && tbl[n].hint == 0x00) {
+				++n;
+				break;
+			}
+		}
+		gXpCStateOrigCount = n;
+	}
 	XEPM::CStateTuneResult res {};
 	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
 		res = XEPM::tuneCStateTable(tbl, 16, gXpMwaitEdx);
@@ -450,6 +485,74 @@ static void xpTuneCStates() {
 		SYSLOG("xepm", "cstate table tuned: +%u enabled, -%u disabled, %u threshold-adj (mwait=0x%08x)",
 		       res.enabled, res.disabled, res.thresholdAdjusted, gXpMwaitEdx);
 	}
+}
+
+static int xpSysctlCst(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+	int val = __atomic_load_n(&gXpCstActive, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(nullptr, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (val != 0 && val != 1)
+		return EINVAL;
+	if (!gXpCStateTablePtr || !*gXpCStateTablePtr || gXpCStateOrigCount == 0)
+		return ENOTSUP;
+	XEPM::CStateEntry *tbl = *gXpCStateTablePtr;
+	if (val == 0) {
+		if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
+			for (size_t i = 0; i < gXpCStateOrigCount; ++i)
+				tbl[i] = gXpCStateOrig[i];
+			MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+		}
+		__atomic_store_n(&gXpCstActive, 0, __ATOMIC_RELEASE);
+		SYSLOG("xepm", "cstate table restored to original XCPM entries (%zu rows)", gXpCStateOrigCount);
+	} else {
+		__atomic_store_n(&gXpCstActive, 1, __ATOMIC_RELEASE);
+		xpTuneCStates();
+	}
+	return 0;
+}
+
+static int xpSysctlSensors(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+	XEPM::SensorSnapshot snap {};
+	snap.version = 1U;
+	if (gXpHybridCpu)
+		snap.flags |= XEPM::kSensorHybridCpu;
+	snap.tjMaxC = 100;
+	uint64_t val = 0;
+	if (xpRdmsrSafe(XEPM::kMsrTemperatureTarget, val))
+		snap.tjMaxC = XEPM::decodeTjMaxC(val);
+	if (xpRdmsrSafe(XEPM::kMsrPackageThermStatus, val) &&
+	    XEPM::decodeThermalTempC(val, snap.tjMaxC, snap.pkgTempC))
+		snap.flags |= XEPM::kSensorPkgTempValid;
+	if (xpRdmsrSafe(XEPM::kMsrThermStatus, val) &&
+	    XEPM::decodeThermalTempC(val, snap.tjMaxC, snap.coreTempC))
+		snap.flags |= XEPM::kSensorCoreTempValid;
+	if (xpRdmsrSafe(XEPM::kMsrRaplPowerUnit, val)) {
+		const uint32_t eShift = XEPM::raplEnergyUnitShift(val);
+		if (eShift) {
+			snap.energyUnitShift = eShift;
+			uint64_t pkgE = 0, iaE = 0, gtE = 0;
+			if (xpRdmsrSafe(XEPM::kMsrPkgEnergyStatus, pkgE)) {
+				snap.pkgEnergyRaw = static_cast<uint32_t>(pkgE & 0xFFFFFFFFULL);
+				snap.flags |= XEPM::kSensorRaplValid;
+			}
+			if (xpRdmsrSafe(XEPM::kMsrPp0EnergyStatus, iaE))
+				snap.iaEnergyRaw = static_cast<uint32_t>(iaE & 0xFFFFFFFFULL);
+			if (xpRdmsrSafe(XEPM::kMsrPp1EnergyStatus, gtE))
+				snap.gtEnergyRaw = static_cast<uint32_t>(gtE & 0xFFFFFFFFULL);
+		}
+	}
+	snap.gtFreqMhz = __atomic_load_n(&gXpGtFreqMhz, __ATOMIC_RELAXED);
+	if (gXpHasLeaf1A) {
+		uint32_t a = 0, b = 0, c = 0, d = 0;
+		xpCpuid(0x1A, a, b, c, d);
+		snap.cpuCoreType = (a >> 24) & 0xFFU;
+	}
+	uint64_t abstime = 0, ns = 0;
+	clock_get_uptime(&abstime);
+	absolutetime_to_nanoseconds(abstime, &ns);
+	snap.timestampNs = ns;
+	return SYSCTL_OUT(req, &snap, sizeof(snap));
 }
 
 static void xpSleepDriverlessPci() {
@@ -519,6 +622,9 @@ SYSCTL_PROC(_debug_xepm, OID_AUTO, gpu_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 SYSCTL_PROC(_debug_xepm, OID_AUTO, fence_kick, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlFenceKick, "I", "IOAccelFenceMachine missed flush-notify recheck (0=off, 1=on)");
 SYSCTL_INT(_debug_xepm, OID_AUTO, fence_misses, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpFenceMisses, 0, "Flush-notify interrupts with unchanged stamp cache");
 SYSCTL_INT(_debug_xepm, OID_AUTO, fence_kicks, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpFenceKicks, 0, "Delayed 200us stamp rechecks that kicked IOAccelFenceMachine");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, cst, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlCst, "I", "Live C6/C8/C10 table override (1=tuned, 0=original XCPM)");
+SYSCTL_INT(_debug_xepm, OID_AUTO, hybrid, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpHybridCpu, 0, "Intel hybrid P/E CPU detected (broad support, untested)");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, sensors, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xpSysctlSensors, "S,xepm_sensors", "Non-root thermal and RAPL energy snapshot (56 bytes)");
 
 int xePmGpuMinMhz() {
 	return __atomic_load_n(&gXpGpuMinMhz, __ATOMIC_RELAXED);
@@ -536,16 +642,35 @@ void xePmRecordFenceKick() {
 	__atomic_fetch_add(&gXpFenceKicks, 1, __ATOMIC_RELAXED);
 }
 
+void xePmRecordGtFreqMhz(uint32_t mhz) {
+	__atomic_store_n(&gXpGtFreqMhz, mhz, __ATOMIC_RELAXED);
+}
+
 void xePmInstall(KernelPatcher &patcher) {
 	if (!checkKernelArgument("-wex-pmg4"))
 		return;
 
 	uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+	xpCpuid(0x00, eax, ebx, ecx, edx);
+	const uint32_t maxLeaf = eax;
+	gXpHasLeaf1A = (maxLeaf >= 0x1A);
+
 	xpCpuid(0x05, eax, ebx, ecx, edx);
 	gXpMwaitEdx = edx;
 
 	xpCpuid(0x06, eax, ebx, ecx, edx);
 	gXpHwpCap = (eax & (1U << 7)) != 0;
+
+	if (maxLeaf >= 0x07) {
+		xpCpuid(0x07, eax, ebx, ecx, edx);
+		gXpHybridCpu = ((edx & (1U << 15)) != 0) ? 1 : 0;
+	}
+	if (gXpHybridCpu && maxLeaf >= 0x16) {
+		xpCpuid(0x16, eax, ebx, ecx, edx);
+		const uint32_t maxMhz = ebx & 0xFFFFU;
+		if (maxMhz >= 1500U && maxMhz <= 7000U)
+			gXpNominalRatio = maxMhz / 100U;
+	}
 
 	gXpRdmsr64Carefully = reinterpret_cast<Rdmsr64CarefullyFn>(
 		patcher.solveSymbol(KernelPatcher::KernelID, "_rdmsr64_carefully"));
@@ -604,6 +729,9 @@ void xePmInstall(KernelPatcher &patcher) {
 		sysctl_register_oid(&sysctl__debug_xepm_fence_kick);
 		sysctl_register_oid(&sysctl__debug_xepm_fence_misses);
 		sysctl_register_oid(&sysctl__debug_xepm_fence_kicks);
+		sysctl_register_oid(&sysctl__debug_xepm_cst);
+		sysctl_register_oid(&sysctl__debug_xepm_hybrid);
+		sysctl_register_oid(&sysctl__debug_xepm_sensors);
 		gXpSysctlRegistered = true;
 	}
 

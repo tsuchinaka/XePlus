@@ -735,6 +735,7 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
      *frequency=encoded;
      __atomic_store_n(&tglHostRPSCap,caps,__ATOMIC_RELAXED);
      __atomic_store_n(&tglHostRPSLast,encoded,__ATOMIC_RELAXED);
+     xePmRecordGtFreqMhz(((encoded>>23)/3U)*50U);
      __atomic_fetch_add(&tglHostRPSAnswered,1ULL,__ATOMIC_RELAXED);
      return 0;
     }

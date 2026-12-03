@@ -4,19 +4,23 @@
 
 A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7`) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
 
-> Everything added in this fork has only been tested on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia). If you are on different hardware, use upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe). The built kext keeps the `WhateverXe.kext` / `org.b00t0x.WhateverXe` name so it drops cleanly into OpenCore and works with upstream Graphics payloads.
+> **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The built kext keeps the `WhateverXe.kext` / `org.b00t0x.WhateverXe` name so it drops cleanly into OpenCore and works with upstream Graphics payloads.
 
 [日本語 (upstream)](README_ja.md) · [CHANGELOG](CHANGELOG.md)
 
 ## What's different from upstream
 
-All changes are guarded so non-G4 / non-B0 setups keep upstream behavior:
+All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless opted in:
 
-- **UHD G4 (`9A78`) caps:** Sets the 6-bank URB layout (`384 KiB` / 6 subslices), patches `fL3CacheSizeInKb` to `2880 KiB` (instead of the 8-bank `3840 KiB`), and reads `GEN6_RP_STATE_CAP` (`0x145998`) to expose the real `100–1250 MHz` clock range. Keep `AAPL,ig-platform-id` at `0x9A490000`.
-- **Power profile (`-wex-pmg4`):** Opt-in boot arg for Tiger Lake-U. Enables C6/C8/C10, disables unsupported C3/C7s, puts unbound TGL PCI devices (`9A03`, `9A11`) into `D3hot`, and auto-applies `PL1` up to silicon TDP (`28 W` on i3-1115G4 when unlocked) plus GPU-favoring power balance (`PP0=4`, `PP1=28`) on boot and wake. Exposes live `sysctl debug.xepm.*` knobs.
-- **Metal working-set override (`framebuffer-unifiedmem`):** Optional `DeviceProperties` entry on `IGPU` (e.g. `000000c0` for `3072 MiB`), clamped to `[512 MiB, min(3584 MiB, RAM / 2)]`, raising `"VRAM,totalMB"` and `MTLDevice.recommendedMaxWorkingSetSize`.
-- **TGL-B0 RCS & post-wake GSYNC fixes (`#267`):** Enables the 5 Gen12/TGL-B0 workarounds on physical `9A78` and `9A49` rev `0x01` (`TGLGSYNCDisable`, `TGLSameTailRestore`, `TGLContextCacheIndirect`, `TGLRPCSFullSlice`, `TGLCompletionConstAlternative`) and tracks engine resets so `0xB0A0[2]` is re-applied once after sleep/wake or a GT reset.
-- **Safari `WebKit.GPU` allowlist (`#277`):** Allows `CS` (from Graphics `0.4.6`) and `impostor_orig.dylib` (used by the optional Metal 14 / Vulkan shim in [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics)) inside the `WebKit.GPU` sandbox.
+- **UHD G4 (`9A78`) caps (verified):** Sets the 6-bank URB layout (`384 KiB` / 6 subslices), patches `fL3CacheSizeInKb` to `2880 KiB` (instead of the 8-bank `3840 KiB`), and reads `GEN6_RP_STATE_CAP` (`0x145998`) to expose the real `100–1250 MHz` clock range. Keep `AAPL,ig-platform-id` at `0x9A490000`.
+- **Power profile, live C-state toggle & non-root sensors (`-wex-pmg4`):**
+  - *Verified on TGL-U / UHD G4:* Enables C6/C8/C10, disables unsupported C3/C7s (live toggleable via `debug.xepm.cst=0|1`), puts unbound TGL PCI devices (`9A03`, `9A11`) into `D3hot`, auto-applies `PL1` up to silicon TDP (`28 W` on i3-1115G4 when unlocked) plus GPU-favoring power balance (`PP0=4`, `PP1=28`) on boot and wake, and exposes live `sysctl debug.xepm.*` knobs (`gpu_min_mhz`, `epp`, `pl1_mw`, `pl2_mw`, `pp0_policy`, `pp1_policy`, `cst`).
+  - *Non-root telemetry:* `debug.xepm.sensors` exposes package/core temperatures, RAPL energy counters (Package / CPU / GPU), and requested GT MHz without `sudo` (run `python3 tools/xe_sensors.py --watch`).
+  - *Broad support (**untested**):* Under `-wex-pmg4`, includes Alder Lake / Raptor Lake host-bridge MCHBAR IDs, driverless PCI `D3hot` IDs, and `CPUID 0x1A` hybrid P-core HWP performance rescaling (`debug.xepm.hybrid`); no-op on uniform Tiger Lake CPUs.
+- **Metal/Vulkan completion stall fix (`TGLFenceKick`, `#130`, verified under `-wex-pmg4`):** Hooks `IGHardwareCommandStreamer5::handleFlushNotifyInterruptSecondary` (4 byte-verified sites) and schedules a single 200 µs delayed re-check through Apple's own `IOInterruptEventSource` / `IOWorkLoop` when a flush-notify misses a stamp update, eliminating 100–125 ms `IOAccelFenceMachine` spikes (`debug.xepm.{fence_kick,fence_misses,fence_kicks}`).
+- **Metal working-set override (`framebuffer-unifiedmem`, verified):** Optional `DeviceProperties` entry on `IGPU` (e.g. `000000c0` for `3072 MiB`), clamped to `[512 MiB, min(3584 MiB, RAM / 2)]`, raising `"VRAM,totalMB"` and `MTLDevice.recommendedMaxWorkingSetSize`.
+- **TGL-B0 RCS & post-wake GSYNC fixes (`#267`, verified on `9A78`, untested on `9A49`):** Enables the 5 Gen12/TGL-B0 workarounds on physical `9A78` and `9A49` rev `0x01` and tracks engine resets so `0xB0A0[2]` is re-applied once after sleep/wake or a GT reset.
+- **Safari `WebKit.GPU` allowlist (`#277`, verified):** Allows `CS` (from Graphics `0.4.6`) and `impostor_orig.dylib` (used by the optional Metal 14 / Vulkan shim in [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics)) inside the `WebKit.GPU` sandbox.
 
 ## Install
 

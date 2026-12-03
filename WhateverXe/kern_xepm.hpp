@@ -23,15 +23,24 @@ constexpr uint32_t kHwpScanStart = 0x1000;
 constexpr uint32_t kHwpScanEnd   = 0x1400;
 constexpr uint32_t kHwpWrOffset  = 0x168;
 
+constexpr uint32_t kMsrPlatformInfo       = 0xCE;
+constexpr uint32_t kMsrThermStatus        = 0x19C;
+constexpr uint32_t kMsrTemperatureTarget  = 0x1A2;
+constexpr uint32_t kMsrPackageThermStatus = 0x1B1;
+
 constexpr uint32_t kMsrPmEnable      = 0x770;
+constexpr uint32_t kMsrHwpCap        = 0x771;
 constexpr uint32_t kMsrHwpRequestPkg = 0x772;
 constexpr uint32_t kMsrHwpRequest    = 0x774;
 
-// Intel RAPL & Power Plane Priority MSRs / Tiger Lake MCHBAR MMIO mirror.
+// Intel RAPL & Power Plane Priority MSRs / Gen12 MCHBAR MMIO mirror.
 constexpr uint32_t kMsrRaplPowerUnit      = 0x606;
 constexpr uint32_t kMsrPkgPowerLimit      = 0x610;
+constexpr uint32_t kMsrPkgEnergyStatus    = 0x611;
 constexpr uint32_t kMsrPkgPowerInfo       = 0x614;
+constexpr uint32_t kMsrPp0EnergyStatus    = 0x639;
 constexpr uint32_t kMsrPp0Policy          = 0x63A;
+constexpr uint32_t kMsrPp1EnergyStatus    = 0x641;
 constexpr uint32_t kMsrPp1Policy          = 0x642;
 constexpr uint32_t kMsrPlatformPowerLimit = 0x65C;
 constexpr uint32_t kMchbarCfgOffset       = 0x48;
@@ -113,12 +122,33 @@ inline bool isTglHostBridge(uint16_t vendor, uint16_t device) {
 	if (vendor != 0x8086)
 		return false;
 	switch (device) {
+	// Tiger Lake-U/H/UP3/UP4 (verified on 0x9A04 / 8086:9A78 UHD G4)
 	case 0x9A02:
 	case 0x9A04:
 	case 0x9A12:
 	case 0x9A14:
 	case 0x9A26:
 	case 0x9A36:
+	// Broad support: Alder Lake / Raptor Lake host bridges (untested)
+	case 0x4601:
+	case 0x4602:
+	case 0x4609:
+	case 0x460A:
+	case 0x4621:
+	case 0x4629:
+	case 0x4641:
+	case 0x4648:
+	case 0x4660:
+	case 0x4668:
+	case 0xA700:
+	case 0xA702:
+	case 0xA703:
+	case 0xA706:
+	case 0xA707:
+	case 0xA708:
+	case 0xA716:
+	case 0xA718:
+	case 0xA721:
 		return true;
 	default:
 		return false;
@@ -287,22 +317,113 @@ inline CStateTuneResult tuneCStateTable(CStateEntry *entries, size_t maxEntries,
 	return res;
 }
 
-// Tiger Lake-U/LP auxiliary PCI functions that lack macOS drivers and otherwise
-// stay in D0, blocking Package C8/C10 residency.
+// Intel Gen12+ (Tiger Lake verified; Alder Lake / Raptor Lake broad support, untested)
+// auxiliary PCI functions that lack macOS drivers and otherwise stay in D0,
+// blocking Package C8/C10 residency.
 inline bool isDriverlessTglD3Device(uint16_t vendor, uint16_t device) {
 	if (vendor != 0x8086)
 		return false;
 	switch (device) {
+	// Tiger Lake-U/LP (verified on HP 240 G8: 0x9A03 + 0x9A11)
 	case 0x9A03: // DPTF / Processor Thermal (TCPU)
 	case 0x9A11: // Gaussian & Neural Accelerator (GNA)
 	case 0x9A19: // Image Processing Unit (IPU)
 	case 0x9A1B: // Thunderbolt 4 DMA 0
 	case 0x9A1D: // Thunderbolt 4 DMA 1
 	case 0xA0FC: // Integrated Sensor Hub (ISH)
+	// Broad support: Alder Lake / Raptor Lake (untested)
+	case 0x461D: // ADL DPTF / TCPU
+	case 0x464F: // ADL GNA
+	case 0x465D: // ADL IPU
+	case 0x463E: // ADL TBT4 DMA 0
+	case 0x466D: // ADL TBT4 DMA 1
+	case 0x51FC: // ADL-P ISH
+	case 0x54FC: // ADL-N ISH
+	case 0xA71D: // RPL DPTF / TCPU
+	case 0xA74F: // RPL GNA
+	case 0xA75D: // RPL IPU
+	case 0xA73E: // RPL TBT4 DMA 0
+	case 0xA76D: // RPL TBT4 DMA 1
 		return true;
 	default:
 		return false;
 	}
+}
+
+// Non-root read-only telemetry snapshot exposed via sysctl debug.xepm.sensors.
+struct SensorSnapshot {
+	uint32_t version;         // 1
+	uint32_t flags;           // b0=pkgTemp, b1=coreTemp, b2=raplEnergy, b3=hybridCpu
+	int32_t  tjMaxC;          // TjMax in deg C
+	int32_t  pkgTempC;        // Package temperature in deg C
+	int32_t  coreTempC;       // Current logical CPU temperature in deg C
+	uint32_t energyUnitShift; // MSR 0x606 bits [12:8] (1 / 2^shift Joules)
+	uint32_t pkgEnergyRaw;    // MSR 0x611 lower 32 bits
+	uint32_t iaEnergyRaw;     // MSR 0x639 lower 32 bits
+	uint32_t gtEnergyRaw;     // MSR 0x641 lower 32 bits
+	uint32_t gtFreqMhz;       // Latest HostRPS requested GT frequency in MHz
+	uint32_t cpuCoreType;     // CPUID 0x1A EAX[31:24]: 0x40=P, 0x20=E, 0=uniform
+	uint32_t reserved;
+	uint64_t timestampNs;     // Monotonic uptime in nanoseconds
+};
+static_assert(sizeof(SensorSnapshot) == 56, "Unexpected SensorSnapshot ABI size");
+
+constexpr uint32_t kSensorPkgTempValid  = 1U << 0;
+constexpr uint32_t kSensorCoreTempValid = 1U << 1;
+constexpr uint32_t kSensorRaplValid     = 1U << 2;
+constexpr uint32_t kSensorHybridCpu     = 1U << 3;
+
+inline int32_t decodeTjMaxC(uint64_t tempTargetMsr) {
+	const int32_t tj = static_cast<int32_t>((tempTargetMsr >> 16) & 0xFFULL);
+	return (tj >= 60 && tj <= 115) ? tj : 100;
+}
+
+inline bool decodeThermalTempC(uint64_t thermStatusMsr, int32_t tjMaxC, int32_t &outTempC) {
+	if ((thermStatusMsr & (1ULL << 31)) == 0ULL)
+		return false;
+	const int32_t readout = static_cast<int32_t>((thermStatusMsr >> 16) & 0x7FULL);
+	const int32_t temp = tjMaxC - readout;
+	if (temp < -20 || temp > 125)
+		return false;
+	outTempC = temp;
+	return true;
+}
+
+inline uint32_t raplEnergyUnitShift(uint64_t unitMsr) {
+	const uint32_t shift = static_cast<uint32_t>((unitMsr >> 8) & 0x1FULL);
+	return (shift >= 1U && shift <= 24U) ? shift : 0U;
+}
+
+// Broad support (untested outside TGL-U G4): hybrid Intel P-cores (CPUID 0x1A
+// coreType == 0x40, Alder/Raptor Lake) report HWP performance in non-100MHz
+// units (highestCap > nominal 100MHz turbo bin). Rescales XCPM's max/desired
+// performance bytes proportionally on P-cores while remaining a strict no-op on
+// uniform Tiger Lake CPUs (isHybridPCore == false).
+inline uint64_t computeHybridHwpRequest(
+	uint64_t current, int epp, uint32_t highestCap, uint32_t nominalRatio, bool isHybridPCore) {
+	uint64_t next = current;
+	if (isHybridPCore && highestCap > nominalRatio && nominalRatio >= 10U && highestCap <= 255U) {
+		const uint32_t minPerf = static_cast<uint32_t>(current & 0xFFULL);
+		const uint32_t maxPerf = static_cast<uint32_t>((current >> 8) & 0xFFULL);
+		const uint32_t desPerf = static_cast<uint32_t>((current >> 16) & 0xFFULL);
+		auto rescale = [&](uint32_t v) -> uint32_t {
+			if (v == 0U || v >= highestCap)
+				return v;
+			uint32_t s = (v * highestCap + (nominalRatio / 2U)) / nominalRatio;
+			if (s > highestCap) s = highestCap;
+			if (s < minPerf) s = minPerf;
+			return s;
+		};
+		const uint32_t newMax = rescale(maxPerf);
+		const uint32_t newDes = (desPerf > 0U) ? rescale(desPerf) : 0U;
+		next = (next & ~(0xFFFFULL << 8))
+			| (static_cast<uint64_t>(newMax & 0xFFU) << 8)
+			| (static_cast<uint64_t>(newDes & 0xFFU) << 16);
+	}
+	if (epp >= 0 && epp <= 255) {
+		next = (next & ~(0xFFULL << 24)) | (static_cast<uint64_t>(epp & 0xFF) << 24);
+	}
+	return next;
 }
 
 // Compute Gen12 HostRPS encoded frequency word (50 MHz policy units -> 16.67 MHz
@@ -338,6 +459,7 @@ int  xePmGpuMinMhz();
 bool xePmFenceKickEnabled();
 void xePmRecordFenceMiss();
 void xePmRecordFenceKick();
+void xePmRecordGtFreqMhz(uint32_t mhz);
 #endif
 
 #endif // KERN_XEPM_HPP
