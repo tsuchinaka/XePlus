@@ -567,7 +567,7 @@ private:
 	static uint32_t wrapTGLSetupTimings(void *, IOService *, void *, void *, void *);
 	static uint32_t wrapTGLHWSetMode(void *, IOService *, void *, const void *);
 	mach_vm_address_t orgTGLRetainedMode {}, tglRetainedModeCaller {};
-	static bool selectTGLBootDepth(bool update, void *controller, void *fb, void *path, void *params, const void *timing, void *scaler);
+	static bool keepTGLBootLink(void *controller, void *fb, void *path, void *params, const void *timing, void *scaler);
 	static bool wrapTGLRetainedMode(void *, void *, void *, void *, const void *, void *);
 	bool tglPanelDepthReady {false};
  bool display13PanelPWMReady {},display13PanelPowerReady {},display13PanelProbeReady {};
