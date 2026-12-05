@@ -40,8 +40,9 @@ int main(int argc, char **argv) {
         for(const char *location : {"/System/Library/Frameworks/WebKit.framework/service",
             "/System/Volumes/Preboot/Cryptexes/App/staged/service", "/Applications/Safari Copy.app/service", "/tmp/service"}) {
             imagePath=location;
+            const int before=imageReads;
             assert(allowed((void*)1,true));
-            assert(imageReads==0); // WebKit's executable path is never queried.
+            assert(imageReads==before); // Platform WebKit's executable path is never queried.
         }
         platform=false; assert(!allowed((void*)1,true)); platform=true;
         valid=false; assert(!allowed((void*)1,true)); valid=true;

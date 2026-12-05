@@ -742,6 +742,16 @@ bool tglEarlyReadSerialize(void *,void *,OSSerialize *serializer) {
 uintptr_t tglOriginalPMNotify {};
 uint64_t tglHostRPSCalls {}, tglHostRPSAnswered {};
 uint32_t tglHostRPSLast {}, tglHostRPSCap {};
+static uint32_t tglHostPerfReasons {UINT32_MAX}, tglHostPgEnableObserved {UINT32_MAX};
+static bool tglHostPowerRegsSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t q[5] {1,
+  __atomic_load_n(&tglHostPerfReasons,__ATOMIC_RELAXED),
+  __atomic_load_n(&tglHostPgEnableObserved,__ATOMIC_RELAXED),
+  __atomic_load_n(&tglHostRPSLast,__ATOMIC_RELAXED),
+  static_cast<uint32_t>(__atomic_load_n(&tglHostRPSAnswered,__ATOMIC_RELAXED))};
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
 static uint32_t tglHostRPSEncode(uint32_t requested,uint32_t boost,uint32_t caps) {
  return XEPM::applyGpuMinMhzFloor(requested,boost,caps,xePmGpuMinMhz());
 }
@@ -841,20 +851,15 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
      xePmRecordGtFreqMhz(((encoded>>23)/3U)*50U);
      const uint32_t rpstat1=*reinterpret_cast<volatile uint32_t *>(base+0x1381b4);
      xePmRecordGtActualMhz(XEPM::decodeGtActualMhz(rpstat1));
-     // Upstream #292: host RPS never programs GEN9_PG_ENABLE, so pcode can
-     // keep every GT domain in its IccMax estimate (perf-limit reason OTHER).
-     // Publish the registers only. Do not write them from this callback.
-     // i915 programs PG_ENABLE once at RC6 init, with forcewake, and only for
-     // engines that exist. 0x7FFFF is the all-8-VCS mask; this G4 has one VCS
-     // and Apple left the register at 4. Writing the full mask under load
-     // power-gates live domains (panic 2026-12-05, logd / OSUnserializeXML).
+     // Upstream #292: host RPS never programs GEN9_PG_ENABLE. Read the
+     // mirrors into atomics. Do not write MMIO, and do not setProperty here:
+     // this callback runs on the power timer, and allocating an OSNumber for
+     // ioreg is the logd OSUnserializeXML path (2026-12-05). TGLHostPowerRegs
+     // serializes these values when something actually reads them.
      const uint32_t perfReasons=*reinterpret_cast<volatile uint32_t *>(base+0x1381A8);
      const uint32_t pgEnable=*reinterpret_cast<volatile uint32_t *>(base+0xA210);
-     static uint32_t lastPerfReasons=UINT32_MAX,lastPgEnable=UINT32_MAX;
-     if(perfReasons!=lastPerfReasons){lastPerfReasons=perfReasons;
-      IORegistryEntry::getRegistryRoot()->setProperty("TGLGtPerfLimitReasons",perfReasons,32);}
-     if(pgEnable!=lastPgEnable){lastPgEnable=pgEnable;
-      IORegistryEntry::getRegistryRoot()->setProperty("TGLGtPgEnable",pgEnable,32);}
+     __atomic_store_n(&tglHostPerfReasons,perfReasons,__ATOMIC_RELAXED);
+     __atomic_store_n(&tglHostPgEnableObserved,pgEnable,__ATOMIC_RELAXED);
      __atomic_fetch_add(&tglHostRPSAnswered,1ULL,__ATOMIC_RELAXED);
      return 0;
     }
@@ -4706,6 +4711,9 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(ready) {
         KernelPatcher::RouteRequest route(symbol,tglHostPMNotify,tglOriginalPMNotify);
         ready=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
+    }
+    if(ready) if(auto live=OSSerializer::forTarget(nullptr,tglHostPowerRegsSerialize)) {
+        IORegistryEntry::getRegistryRoot()->setProperty("TGLHostPowerRegs",live);live->release();
     }
     return ready;
 }
@@ -12379,6 +12387,7 @@ __attribute__((noinline)) static void tglInstallG4CapsPatches(
 
 __attribute__((noinline)) static void tglInstallStabilityAndFencePatches(
 	KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size,
+	bool autoNoCCS,
 	void (*ctxWrap)(void *), mach_vm_address_t &orgCtxFree,
 	void (*taskWrap)(void *), mach_vm_address_t &orgTaskFree) {
 	// Opt-in (-wex-pmg4) IOAccelFenceMachine missed flush-notify re-check (#130):
@@ -12441,10 +12450,16 @@ __attribute__((noinline)) static void tglInstallStabilityAndFencePatches(
 		}
 		patcher.clearError();
 	}
-	// Opt-in (-wex-noccs) Intel TGL PRM Vol 14 "SVSM: Dual Context - Invalidate hang"
-	// workaround (#200 / #163): clears EnableMultiContext (bit 33 of accel+0x1190) so
-	// Metal compute executes on RCS instead of running CCS in parallel with RCS.
-	if (checkKernelArgument("-wex-noccs") && size > 0x274B8) {
+	// Intel TGL PRM Vol 14 "SVSM: Dual Context - Invalidate hang" workaround
+	// (#200 / #163) and shared GDRST=0x2 render-domain reset wipe protection:
+	// clears EnableMultiContext (bit 33 of accel+0x1190) so Metal compute
+	// executes on RCS instead of running CCS in parallel with RCS.
+	// Enabled by default on qualified TGL-LP G4 B0 silicon under host scheduling
+	// (-disablegfxfirmware) unless -wex-ccs opts back in; opt-in via -wex-noccs
+	// on all other platforms.
+	const bool noCcsRequested = (checkKernelArgument("-wex-noccs") || autoNoCCS) &&
+		!checkKernelArgument("-wex-ccs");
+	if (noCcsRequested && size > 0x274B8) {
 		static const uint8_t ccsFind[] {
 			0x21,0xD8,0x48,0xC1,0xE0,0x21,0x48,0xB9,
 			0xFF,0xFF,0xFF,0xFF,0xFD,0xFF,0xFF,0xFF
@@ -12654,8 +12669,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLURBBankTopologyReady",urbReady);
 			tglInstallG4CapsPatches(patcher,currentGraphics,index,address,size,g4URB,urbReady,tglG4RPCaps,tglG4RPCapsReady);
+			const bool autoNoCCS=!adlnDetected && checkKernelArgument("-disablegfxfirmware") &&
+				(XELP::kernelOS(version)==XELP::OS::Sequoia || XELP::kernelOS(version)==XELP::OS::Tahoe) &&
+				XELP::isTGLB0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden());
 			tglInstallStabilityAndFencePatches(
-				patcher,index,address,size,
+				patcher,index,address,size,autoNoCCS,
 				wrapTGLContextFree,orgTGLContextFree,
 				wrapTGLTaskFree,orgTGLTaskFree);
             // getGPUInfo enumerates physical engines from 0x9140. Keep its mask
@@ -17010,7 +17028,11 @@ void tglCaptureCSBFailure() {
 
 namespace {
 bool tglHangDetailKernel() {
- return (XELP::kernelOS(version)==XELP::OS::Tahoe);
+ // Read-only failure-path capture using the qualified TGL offsets. It was
+ // first enabled on Tahoe; this 9A78 runs Sequoia, where the same donor
+ // layout applies and every read is bounded, nofault and validated.
+ const auto os=XELP::kernelOS(version);
+ return os==XELP::OS::Tahoe || os==XELP::OS::Sequoia;
 }
 void tglCaptureHangDetail(const TGLHangPending::Capture &pending,const uint8_t *regs,const TGLHangSelect::Selection &selection) {
  // Keep this experiment on the admitted Tahoe kernel family. No additional
@@ -17579,9 +17601,11 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
   if(tglGSYNCObserveReady && renderWakeOwner==tglHost.owner && streamer==tglCSBEngines[0].streamer) {
    // Initialize before the first native request at boot and once after any
    // wake/GT reset that increments the RCS CSB reset generation (issue #267).
-   // RC6 can clear SCRATCH_LNCF2[2] without incrementing resets. Re-read after
-   // RetentionGapNs so the next exec list is not submitted with the bit lost.
-   // A busy burst stays on the fast path: no MMIO until that idle gap.
+   // A later sample may observe that RC6 cleared the bit. It must not write:
+   // apply() reports WriteInhibited, and a zero read during a wedge is
+   // indistinguishable from that clear. Writing 0xB0A0 on the submit path is
+   // how a bad sample becomes a live register store. Re-arm stays in
+   // needsInitialize. A busy burst stays on the fast path.
    static uint64_t tglGSYNCAppliedReset {UINT64_MAX};
    static uint64_t tglGSYNCConfirmedNs {0};
    const uint64_t rcsResetGen = tglCSBEngines[0].resets;
@@ -17600,15 +17624,10 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
      auto read=[&](uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(base+reg);};
      auto write=[&](uint32_t reg,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+reg)=v;};
      auto r=TGLGSYNC::apply(true,awake,initialize,read,write);
-     if(r.status==TGLGSYNC::WriteInhibited && tglGSYNCReady && awake) {
-      r=TGLGSYNC::apply(true,awake,true,read,write);
-     }
      if(r.status==TGLGSYNC::AlreadyDisabled || r.status==TGLGSYNC::Applied) {
       tglGSYNCAppliedReset=rcsResetGen;
       if(nowNs)__atomic_store_n(&tglGSYNCConfirmedNs,nowNs,__ATOMIC_RELAXED);
      }
-     if(r.wrote && r.status==TGLGSYNC::Applied && !initialize)
-      SYSLOG("igfx","TGLGSYNC 0xB0A0[2] lost after idle, re-applied %x -> %x",r.before,r.after);
      const auto ordinal=__atomic_fetch_add(tglGSYNCState+1,1ULL,__ATOMIC_RELAXED);
      if(r.wrote)__atomic_fetch_add(tglGSYNCState+2,1ULL,__ATOMIC_RELAXED);
      if(r.status==TGLGSYNC::AlreadyDisabled)__atomic_fetch_add(tglGSYNCState+3,1ULL,__ATOMIC_RELAXED);

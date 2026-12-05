@@ -155,5 +155,6 @@
   "-wex-vp9": [],
   "-wex-no-teardown-drain": [],
   "-wex-noccs": [],
+  "-wex-ccs": [],
   "-wex-diag": []
 }

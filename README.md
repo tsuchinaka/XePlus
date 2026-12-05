@@ -2,11 +2,11 @@
 
 # XePlus
 
-A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7` base, released as **XePlus `0.0.1`**) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (`0.0.1`), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
+A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7` base, released as **XePlus `0.0.2`**) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (`0.0.1`), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
 
 > **AI assistance:** AI wrote a lot of this. The diff was reviewed and the result was checked on real hardware before it was committed. If that ruins your day, the door is right there.
 
-> **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The OpenCore kext builds as `XePlus.kext` (`com.tsuchinaka.XePlus`, `0.0.1`), while keeping the `org.b00t0x.AppleIntelTGLCompat` provider ABI (`0.5.0`) so signed Graphics payloads continue working cleanly in AuxKC.
+> **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The OpenCore kext builds as `XePlus.kext` (`com.tsuchinaka.XePlus`, `0.0.2`), while keeping the `org.b00t0x.AppleIntelTGLCompat` provider ABI (`0.5.0`) so signed Graphics payloads continue working cleanly in AuxKC.
 
 [CHANGELOG](CHANGELOG.md)
 
@@ -17,7 +17,7 @@ All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless 
 - **UHD G4 (`9A78`) caps (verified):** Sets the 6-bank URB layout (`384 KiB` / 6 subslices), patches `fL3CacheSizeInKb` to `2880 KiB` (instead of the 8-bank `3840 KiB`), and reads `GEN6_RP_STATE_CAP` (`0x145998`) to expose the real `100–1250 MHz` clock range. Keep `AAPL,ig-platform-id` at `0x9A490000`.
 - **Power profile, live C-state toggle & non-root sensors (`-wex-pmg4`):**
   - *Verified on TGL-U / UHD G4:* Enables C6/C8/C10, disables unsupported C3/C7s (live toggleable via `debug.xepm.cst=0|1`), puts unbound TGL PCI devices (`9A03`, `9A11`) into `D3hot`, auto-applies `PL1` up to silicon TDP (`28 W` on i3-1115G4 when unlocked) plus GPU-favoring power balance (`PP0=4`, `PP1=28`) on boot and wake, and exposes live `sysctl debug.xepm.*` knobs (`gpu_min_mhz`, `epp`, `pl1_mw`, `pl2_mw`, `pp0_policy`, `pp1_policy`, `cst`).
-  - *Non-root telemetry:* `debug.xepm.sensors` exposes package/core temperatures, RAPL energy counters (Package / CPU / GPU), and requested GT MHz without `sudo` (run `python3 tools/xe_sensors.py --watch`).
+  - *Non-root telemetry:* `debug.xepm.sensors` exposes package/core temperatures, RAPL energy counters (Package / CPU / GPU), and both requested (`req`) and actual `RPSTAT1` (`act`) GT MHz without `sudo` (run `python3 tools/xe_sensors.py --watch`).
   - *Broad support (**untested**):* Under `-wex-pmg4`, includes Alder Lake / Raptor Lake host-bridge MCHBAR IDs, driverless PCI `D3hot` IDs, and `CPUID 0x1A` hybrid P-core HWP performance rescaling (`debug.xepm.hybrid`); no-op on uniform Tiger Lake CPUs.
 - **Metal/Vulkan completion stall fix (`TGLFenceKick`, `#130`, verified under `-wex-pmg4`):** Hooks `IGHardwareCommandStreamer5::handleFlushNotifyInterruptSecondary` (4 byte-verified sites) and schedules a single 200 µs delayed re-check through Apple's own `IOInterruptEventSource` / `IOWorkLoop` when a flush-notify misses a stamp update, eliminating 100–125 ms `IOAccelFenceMachine` spikes (`debug.xepm.{fence_kick,fence_misses,fence_kicks}`).
 - **Metal working-set override (`framebuffer-unifiedmem`, verified):** Optional `DeviceProperties` entry on `IGPU` (e.g. `000000c0` for `3072 MiB`), clamped to `[512 MiB, min(3584 MiB, RAM / 2)]`, raising `"VRAM,totalMB"` and `MTLDevice.recommendedMaxWorkingSetSize`.
@@ -30,7 +30,8 @@ All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless 
 - **TGL stability & media teardown fixes (`#213`/`#262`, `#62`/`#137`, `#200`/`#163`):**
   - Skips benign Gen12 CSB12 duplicate same-context completion entries (`#213`/`#262`) instead of triggering a `CSB12-intake error=4` kernel panic while preserving `r103` raw-zero rejection.
   - Adds a bounded 50 ms `TGLContextTeardownBarrier` (`IGHardwareContext::free` / `IGAccelTask::free`, vtable-verified against `IGScheduler5`, opt-out `-wex-no-teardown-drain`) to drain in-flight post-sync writes before freeing GPU contexts (`#62`/`#137`).
-  - Adds opt-in `-wex-noccs` (`TGLNoCCSReady`, byte-verified `EnableMultiContext` clear) to run Metal compute on RCS instead of racing CCS + RCS in parallel (`#200`/`#163`, Intel TGL PRM Vol 14 workaround).
+  - Disables parallel CCS (`TGLNoCCSReady`, byte-verified `EnableMultiContext` clear) by default on qualified Tiger Lake-LP G4 B0 silicon under `-disablegfxfirmware` (opt-out `-wex-ccs`, opt-in `-wex-noccs` on other GPUs) so Metal compute executes on RCS instead of hitting the Intel TGL PRM Vol 14 dual-context SVSM hang or the shared `GDRST = 0x2` render-domain reset wipe (`#200`/`#163`).
+  - Caps `IGScheduler5::checkForProgress` (`TGLProgressWatchReady`) at 200 ms from `IGAccelEventMachine::eventTimeout` and supports opt-in `-wex-vp9` (`IOGVAXDecode=2`) plus Orion and `V9` in `XeDataPolicy`.
 
 ## Install
 

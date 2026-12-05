@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.0.2
+
+Update XePlus to 0.0.2 and keep XePlus-Graphics at 0.0.1.
+
+### Fixed
+
+- Enable `NoCCS` (`EnableMultiContext = 0`, `TGLNoCCSReady`) by default on qualified Tiger Lake-LP G4 B0 silicon (`8086:9A78` rev `0x01`) under `-disablegfxfirmware` (opt-out `-wex-ccs`, opt-in `-wex-noccs` on other GPUs). Routes Metal compute to RCS instead of running CCS in parallel, eliminating both the Intel TGL PRM Vol 14 `"SVSM: Dual Context - Invalidate hang"` and the fatal shared `GDRST = 0x2` render-domain reset wipe where a CCS reset zeroed RCS `0x2080` (`HWS_PGA`) and `0x229c` (`RCS_GFX_MODE`) and froze `WindowServer` until a 120 s `watchdogd` panic.
+- Bound `IGScheduler5::checkForProgress` (`TGLProgressWatchReady`) to 200 ms when entered from `IGAccelEventMachine::eventTimeout`, preventing the native 25,000-iteration loop from holding the command gate until a watchdog panic.
+- Replay the donor one-shot completion stamp on successful RCS (`engine 0`) and Blit (`engine 2`) resets without copying the unbounded retry jump at `0x4cab8`.
+- Stop allocating `OSNumber` properties via `setProperty` inside the `tglHostPMNotify` power timer callback (preventing `logd` / `OSUnserializeXML` heap corruption) and never write `GEN9_PG_ENABLE` (`0xA210`) from `pmNotify`; expose read-only power mirrors on demand via `TGLHostPowerRegs`.
+- Keep `TGLGSYNC` (`0xB0A0[2]`) writes strictly scoped to `needsInitialize` (boot and reset generations) without forcing live-submit MMIO writes on `WriteInhibited` samples.
+- Avoid querying `executableVnode` in `XeDataAccess` for Apple platform `com.apple.WebKit.GPU` binaries while keeping non-platform Orion WebKit GPU processes admitted.
+- Add HBR3 rate 30 (`#289`) in Type-C display guards.
+
+### Added
+
+- Decode real actual GT frequency from mirrored `RPSTAT1` (`0x1381b4`, `[19:11] * 50 / 3`) in `debug.xepm.sensors` (`gtActualMhz`, `kSensorGtActualValid`) and `tools/xe_sensors.py` (`act` alongside `req`).
+- Admit Orion (`com.kagi.kagimacOS` and Orion's bundled `WebKit.GPU` service) and the optional `V9` VP9 library inside `XeDataPolicy`, plus opt-in `-wex-vp9` (`IOGVAXDecode=2`, `TGLVP9DecodeReady`, `#295a`).
+- Enable read-only `TGLHangDetail0` failure-path capture on Sequoia in addition to Tahoe.
+
 ## 0.0.1
 
 Initial XePlus release (based on WhateverXe 0.8.7). Use with XePlus-Graphics 0.0.1.

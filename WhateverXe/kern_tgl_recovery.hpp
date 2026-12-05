@@ -14,6 +14,12 @@ using WaitStamp=bool (*)(void *,uint32_t *,uint32_t,uint32_t);
 struct StampOps { SubmitStamp submit; WaitStamp wait; };
 enum class StampStatus : uint8_t { NotRun, Complete, TimedOut };
 
+// Donor 0x4ca5b: after resetOK, engine 0 takes the stamp path with no
+// status read. The retry jmp at 0x4cab8 is not copied.
+constexpr bool rcsLostStamp(bool resetOK,uint8_t engine,bool affected) {
+	return resetOK && engine==0 && affected;
+}
+
 struct Result {
 	uintptr_t ring, context, affected;
 	uint32_t index, failuresBefore, failuresAfter;
@@ -23,10 +29,9 @@ struct Result {
 	uint32_t targetStamp, observedStamp;
 };
 
-// Keep the ICL single-pass contract for a failed reset and non-BCS engines.
-// On successful Blit reset, replay the donor's bounded completion sequence:
-// resume, increment the affected event stamp, submit and wait once. A timeout
-// accounts a failure and returns; never retry under IOAccel's recovery locks.
+// Donor 0x4ca56: RCS (engine 0) is the stamp path. Its retry jmp is not
+// copied. Blit keeps the same one-shot stamp. A timeout accounts a failure
+// and returns; never retry under IOAccel's recovery locks. No second resume.
 inline Result resetAndResume(void *channel,const StampOps &stamp) {
 	void *ring=field<void *>(channel,0x130);
 	void *context=field<void *>(ring,0x20);
@@ -46,7 +51,8 @@ inline Result resetAndResume(void *channel,const StampOps &stamp) {
 	void *scheduler=field<void *>(owner,0x1250); // ICL uses1280.
 	using Resume=void (*)(void *);
 	field<Resume>(field<void *>(scheduler,0),0x180)(scheduler);
-	if (result.resetOK && result.engine==2 && affected) {
+	// One stamp and one wait. No post-reset status read, no retry, no second resume.
+	if ((result.resetOK && result.engine==2 && affected) || rcsLostStamp(result.resetOK,result.engine,affected)) {
 		// Native resume can change owner state; reload exactly as the TGL caller.
 		owner=field<void *>(channel,0x18);
 		void *events=field<void *>(owner,0x380);

@@ -42,6 +42,11 @@ bool allowed(void *vnode, bool executable) {
         // Current process lifetime covers these kernel queries; do not cache by
         // PID/path (exec and PID reuse would invalidate such a cache).
         if (!signingIdentity || !platformBinary || !signatureValid) return false;
+        const char *id = signingIdentity(process);
+        const bool isPlatform = platformBinary(process) != 0;
+        const bool isValid = signatureValid(process) != 0;
+        if (XeDataPolicy::webKitGPU(id, isPlatform, isValid, nullptr)) return true;
+        if (!isValid || isPlatform || !id) return false;
         // Reuse the caller's path buffer (boot-stack budget): the file path
         // was already consumed by clientForFile above.
         const char *exe = nullptr;
@@ -50,8 +55,7 @@ bool allowed(void *vnode, bool executable) {
             if (!getPath(image, path, &exeLength)) exe = path;
             putVnode(image);
         }
-        return XeDataPolicy::webKitGPU(signingIdentity(process),
-            platformBinary(process) != 0, signatureValid(process) != 0, exe);
+        return XeDataPolicy::webKitGPU(id, isPlatform, isValid, exe);
     }
     // The native compiler exception is only needed on Sonoma and later.
     if (getKernelVersion() < KernelVersion::Sonoma) return false;
