@@ -46,6 +46,7 @@ uint32_t gXpNominalRatio = 0;
 alignas(64) int gXpFenceMisses = 0; // flush-notify interrupts that saw no changed stamp
 int gXpFenceKicks = 0;              // delayed 200us re-checks that woke IOAccelFenceMachine
 uint32_t gXpGtFreqMhz = 0;
+uint32_t gXpGtActualMhz = 0;
 
 // Cold C-state backup and RAPL / MCHBAR / Power Plane Policy state.
 alignas(64) XEPM::CStateEntry gXpCStateOrig[16] {};
@@ -549,6 +550,9 @@ static int xpSysctlSensors(struct sysctl_oid *, void *, int, struct sysctl_req *
 		}
 	}
 	snap.gtFreqMhz = __atomic_load_n(&gXpGtFreqMhz, __ATOMIC_RELAXED);
+	snap.gtActualMhz = __atomic_load_n(&gXpGtActualMhz, __ATOMIC_RELAXED);
+	if (snap.gtActualMhz)
+		snap.flags |= XEPM::kSensorGtActualValid;
 	if (gXpHasLeaf1A) {
 		uint32_t a = 0, b = 0, c = 0, d = 0;
 		xpCpuid(0x1A, a, b, c, d);
@@ -650,6 +654,11 @@ void xePmRecordFenceKick() {
 
 void xePmRecordGtFreqMhz(uint32_t mhz) {
 	__atomic_store_n(&gXpGtFreqMhz, mhz, __ATOMIC_RELAXED);
+}
+
+void xePmRecordGtActualMhz(uint32_t mhz) {
+	if (mhz)
+		__atomic_store_n(&gXpGtActualMhz, mhz, __ATOMIC_RELAXED);
 }
 
 void xePmInstall(KernelPatcher &patcher) {

@@ -104,6 +104,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_csb.hpp"
 #include "kern_tgl_context_cache.hpp"
 #include "kern_tgl_gsync.hpp"
+#include "kern_tgl_progress.hpp"
 #include "kern_tgl_rpcs.hpp"
 #include "kern_tgl_vm.hpp"
 #include "kern_tgl_ppgtt.hpp"
@@ -388,6 +389,61 @@ bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
 }
 }
 
+namespace {
+mach_vm_address_t orgTGLCheckProgress {}, tglEventTimeoutStart {}, tglEventTimeoutEnd {};
+uint32_t tglProgressGiveUps {};
+bool wrapTGLCheckProgress(void *scheduler, unsigned type) {
+ auto org=reinterpret_cast<bool (*)(void *, unsigned)>(orgTGLCheckProgress);
+ const auto ret=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+ if(!org || !TGLProgress::callerIsEventTimeout(ret, tglEventTimeoutStart, tglEventTimeoutEnd))
+  return org ? org(scheduler, type) : false;
+ // IOAF already reported this display event late. Do not park the graphics
+ // workloop in the donor's 25000-iteration uninterruptible wait: that outlives
+ // the 120s userspace watchdog, WindowServer cannot exit, and the kernel panics.
+ if(!scheduler || type>4)return false;
+ auto cs=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(scheduler)+0xca0+type*8);
+ if(!cs)return false;
+ auto stampAt=reinterpret_cast<volatile uint32_t *>(cs+0x1c40);
+ const uint32_t before=*stampAt;
+ uint64_t startTicks=0, startNs=0;
+ clock_get_uptime(&startTicks);absolutetime_to_nanoseconds(startTicks,&startNs);
+ for(unsigned i=0;i<11;++i) {
+  uint64_t ticks=0, ns=0;
+  clock_get_uptime(&ticks);absolutetime_to_nanoseconds(ticks,&ns);
+  const auto decision=TGLProgress::decide(before, *stampAt, startNs, ns);
+  if(decision==TGLProgress::Decision::Progress)return true;
+  if(decision==TGLProgress::Decision::GiveUp)break;
+  IOSleep(20);
+ }
+ const auto n=__atomic_add_fetch(&tglProgressGiveUps,1,__ATOMIC_RELAXED);
+ if(n==1 || !(n&15U))
+  SYSLOG("igfx","TGL display event timeout: no stamp progress in 200ms, releasing workloop (giveUps=%u stamp=%u)",n,before);
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLProgressGiveUps",n,32);
+ return false;
+}
+__attribute__((noinline)) void tglInstallProgressWatch(KernelPatcher &patcher,size_t index,
+ mach_vm_address_t address,size_t size) {
+ const char *symbol="__ZN12IGScheduler516checkForProgressE10IGHwCsType";
+ const char *timeout="__ZN19IGAccelEventMachine12eventTimeoutEi";
+ auto site=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);
+ auto ev=patcher.solveSymbol<mach_vm_address_t>(index,timeout,address,size);
+ static const uint8_t entry[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,
+  0x4C,0x8B,0x6F,0x10,0x41,0xF6,0x85,0x90,0x11,0x00,0x00,0x20};
+ static const uint8_t limit[] {0x41,0x81,0xFE,0xA8,0x61,0x00,0x00};
+ bool ready=site==address+0x37f7e && ev==address+0x15f22 && size>0x38042 &&
+  !memcmp(reinterpret_cast<void *>(site),entry,sizeof(entry)) &&
+  !memcmp(reinterpret_cast<void *>(site+TGLProgress::IterationLimitSiteOffset),limit,sizeof(limit));
+ patcher.clearError();
+ if(ready) {
+  tglEventTimeoutStart=ev;
+  tglEventTimeoutEnd=ev+0x1fe;
+  KernelPatcher::RouteRequest hook[] {{symbol,reinterpret_cast<mach_vm_address_t>(wrapTGLCheckProgress),orgTGLCheckProgress}};
+  ready=patcher.routeMultiple(index,hook,1,address,size);
+  patcher.clearError();
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLProgressWatchReady",ready);
+}
+}
 void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
@@ -783,6 +839,22 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
      __atomic_store_n(&tglHostRPSCap,caps,__ATOMIC_RELAXED);
      __atomic_store_n(&tglHostRPSLast,encoded,__ATOMIC_RELAXED);
      xePmRecordGtFreqMhz(((encoded>>23)/3U)*50U);
+     const uint32_t rpstat1=*reinterpret_cast<volatile uint32_t *>(base+0x1381b4);
+     xePmRecordGtActualMhz(XEPM::decodeGtActualMhz(rpstat1));
+     // Upstream #292: host RPS never programs GEN9_PG_ENABLE, so pcode can
+     // keep every GT domain in its IccMax estimate (perf-limit reason OTHER).
+     // Publish the registers only. Do not write them from this callback.
+     // i915 programs PG_ENABLE once at RC6 init, with forcewake, and only for
+     // engines that exist. 0x7FFFF is the all-8-VCS mask; this G4 has one VCS
+     // and Apple left the register at 4. Writing the full mask under load
+     // power-gates live domains (panic 2026-12-05, logd / OSUnserializeXML).
+     const uint32_t perfReasons=*reinterpret_cast<volatile uint32_t *>(base+0x1381A8);
+     const uint32_t pgEnable=*reinterpret_cast<volatile uint32_t *>(base+0xA210);
+     static uint32_t lastPerfReasons=UINT32_MAX,lastPgEnable=UINT32_MAX;
+     if(perfReasons!=lastPerfReasons){lastPerfReasons=perfReasons;
+      IORegistryEntry::getRegistryRoot()->setProperty("TGLGtPerfLimitReasons",perfReasons,32);}
+     if(pgEnable!=lastPgEnable){lastPgEnable=pgEnable;
+      IORegistryEntry::getRegistryRoot()->setProperty("TGLGtPgEnable",pgEnable,32);}
      __atomic_fetch_add(&tglHostRPSAnswered,1ULL,__ATOMIC_RELAXED);
      return 0;
     }
@@ -13461,6 +13533,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
+			tglInstallProgressWatch(patcher,index,address,size);
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
 			// accelerator rejected before either native lifecycle callback.
@@ -15791,6 +15864,16 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	    OSDynamicCast(OSDictionary, that->getProperty("IOGVAHEVCDecodeCapabilities")))
 		that->setProperty("IOGVAHEVCDecode", "2");
 
+	// VP9 decode admission mirrors HEVC: AppleGVAVPXDecoder registers vp09
+	// only when the GPU publishes IOGVAXDecode. Opt-in because the TGL VA
+	// driver has no VP9 context yet; publishing alone does not decode, the
+	// VA library component is separate (upstream #295).
+	if (checkKernelArgument("-wex-vp9")) {
+		if (!that->getProperty("IOGVAXDecode"))
+			that->setProperty("IOGVAXDecode", "2");
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLVP9DecodeReady", true);
+	}
+
 	if (!tglBlitScratchSize || (*tglBlitScratchSize!=0xD240 && *tglBlitScratchSize!=0xE000)) {
 		SYSLOG("igfx", "TGL blit scratch parameter mismatch");
 		return false;
@@ -17496,17 +17579,21 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
   if(tglGSYNCObserveReady && renderWakeOwner==tglHost.owner && streamer==tglCSBEngines[0].streamer) {
    // Initialize before the first native request at boot and once after any
    // wake/GT reset that increments the RCS CSB reset generation (issue #267).
-   // Also verify retention once every 256 RCS submits so if RC6/power-gating
-   // ever clears SCRATCH_LNCF2[2] without incrementing resets, it is caught
-   // and re-applied immediately instead of hitting a B0 Signature 801 hang.
+   // RC6 can clear SCRATCH_LNCF2[2] without incrementing resets. Re-read after
+   // RetentionGapNs so the next exec list is not submitted with the bit lost.
+   // A busy burst stays on the fast path: no MMIO until that idle gap.
    static uint64_t tglGSYNCAppliedReset {UINT64_MAX};
-   static uint32_t tglGSYNCSampleSeq {0};
+   static uint64_t tglGSYNCConfirmedNs {0};
    const uint64_t rcsResetGen = tglCSBEngines[0].resets;
    const bool initialize = TGLGSYNC::needsInitialize(
        tglGSYNCReady, n, tglHost.startingOwner == renderWakeOwner,
        rcsResetGen, tglGSYNCAppliedReset);
-   const uint32_t gsyncSeq = __atomic_fetch_add(&tglGSYNCSampleSeq, 1U, __ATOMIC_RELAXED);
-   if (__builtin_expect(initialize || tglDiagEnabled || !(gsyncSeq & 255U), 0)) {
+   uint64_t nowNs=0,ticks=0;
+   clock_get_uptime(&ticks);absolutetime_to_nanoseconds(ticks,&nowNs);
+   const uint64_t confirmed=__atomic_load_n(&tglGSYNCConfirmedNs,__ATOMIC_RELAXED);
+   const bool retain=initialize || tglDiagEnabled ||
+    TGLGSYNC::needsRetentionSample(nowNs,confirmed,TGLGSYNC::RetentionGapNs);
+   if (__builtin_expect(retain, 0)) {
     if(auto base=tglHostBase()) {
      const auto ack=*reinterpret_cast<volatile uint32_t *>(base+0xD84);
      const bool awake = ack!=UINT32_MAX && (ack&2);
@@ -17516,8 +17603,12 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
      if(r.status==TGLGSYNC::WriteInhibited && tglGSYNCReady && awake) {
       r=TGLGSYNC::apply(true,awake,true,read,write);
      }
-     if(r.status==TGLGSYNC::AlreadyDisabled || r.status==TGLGSYNC::Applied)
+     if(r.status==TGLGSYNC::AlreadyDisabled || r.status==TGLGSYNC::Applied) {
       tglGSYNCAppliedReset=rcsResetGen;
+      if(nowNs)__atomic_store_n(&tglGSYNCConfirmedNs,nowNs,__ATOMIC_RELAXED);
+     }
+     if(r.wrote && r.status==TGLGSYNC::Applied && !initialize)
+      SYSLOG("igfx","TGLGSYNC 0xB0A0[2] lost after idle, re-applied %x -> %x",r.before,r.after);
      const auto ordinal=__atomic_fetch_add(tglGSYNCState+1,1ULL,__ATOMIC_RELAXED);
      if(r.wrote)__atomic_fetch_add(tglGSYNCState+2,1ULL,__ATOMIC_RELAXED);
      if(r.status==TGLGSYNC::AlreadyDisabled)__atomic_fetch_add(tglGSYNCState+3,1ULL,__ATOMIC_RELAXED);
@@ -21811,7 +21902,7 @@ uint32_t XE::wrapTGLSignalLevels(void *port, uint32_t swing, uint32_t emphasis, 
 	const bool target = callbackXE->tglDekelReady && !overrideConfig && config &&
 		callbackXE->tglLegacyTCEligible(config[0]) && config[3] == 1 &&
 		*reinterpret_cast<uint32_t *>(bytes + 0x550) == 4 &&
-		(rate == 6 || rate == 10 || rate == 20) &&
+		(rate == 6 || rate == 10 || rate == 20 || rate == 30) &&
 		swing <= 3 && emphasis <= 3 && swing + emphasis <= 3;
 	if (!target)
 		return FunctionCast(wrapTGLSignalLevels, callbackXE->orgTGLSignalLevels)(port, swing, emphasis, overrideConfig);
@@ -22017,8 +22108,8 @@ void XE::wrapTGLPortWriteReg(void *port, uint32_t reg, uint32_t value) {
 			*reinterpret_cast<uint32_t *>(bytes + 0x550) == 4 &&
 			*reinterpret_cast<uint32_t *>(bytes + 0x590) == reg) {
 			const auto rate = *reinterpret_cast<uint32_t *>(bytes + 0x128);
-			// Guard to the three sink-supported 8b/10b rates observed on MI646.
-			if (rate == 6 || rate == 10 || rate == 20) {
+			// Guard to the 8b/10b rates (RBR, HBR, HBR2 observed on MI646; HBR3 = 81 symbols, Linux DIV_ROUND_UP(port_clock, 10000)).
+			if (rate == 6 || rate == 10 || rate == 20 || rate == 30) {
 				const uint32_t symbols = (rate * 27 + 9) / 10;
 				static uint32_t count {};
 				record[0] = __sync_add_and_fetch(&count, 1);

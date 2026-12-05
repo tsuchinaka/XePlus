@@ -363,7 +363,7 @@ struct SensorSnapshot {
 	uint32_t gtEnergyRaw;     // MSR 0x641 lower 32 bits
 	uint32_t gtFreqMhz;       // Latest HostRPS requested GT frequency in MHz
 	uint32_t cpuCoreType;     // CPUID 0x1A EAX[31:24]: 0x40=P, 0x20=E, 0=uniform
-	uint32_t reserved;
+	uint32_t gtActualMhz;     // Latest RPSTAT1 actual GT frequency in MHz (0 = never observed)
 	uint64_t timestampNs;     // Monotonic uptime in nanoseconds
 };
 static_assert(sizeof(SensorSnapshot) == 56, "Unexpected SensorSnapshot ABI size");
@@ -372,6 +372,32 @@ constexpr uint32_t kSensorPkgTempValid  = 1U << 0;
 constexpr uint32_t kSensorCoreTempValid = 1U << 1;
 constexpr uint32_t kSensorRaplValid     = 1U << 2;
 constexpr uint32_t kSensorHybridCpu     = 1U << 3;
+constexpr uint32_t kSensorGtActualValid = 1U << 4;
+
+// GEN12_RPSTAT1 mirror [19:11] in 50/3 MHz units (same register and decode
+// as the tglPowerSerialize record in kern_xe.cpp). 0 = outside the sane range.
+inline uint32_t decodeGtActualMhz(uint32_t rpstat1) {
+	const uint32_t mhz = ((rpstat1 >> 11) & 0x1FFU) * 50U / 3U;
+	return (mhz >= 50U && mhz <= 2000U) ? mhz : 0U;
+}
+
+// GEN9_PG_ENABLE (0xA210) bits, matching i915 gen11_rc6_enable().
+// i915 ORs render+media+sampler plus HCP/MFX for each VCS that exists, once,
+// with forcewake, after RC6 thresholds. The 8-VCS OR is 0x7FFFF. TGL-U G4 has
+// one VCS (0x1F). Apple left this register at 4 (sampler only). Never write
+// the all-VCS mask from the host RPS callback. Perf-limit reason bit 8 is OTHER.
+constexpr uint32_t kGtPgEnableRender = 1U << 0;
+constexpr uint32_t kGtPgEnableMedia = 1U << 1;
+constexpr uint32_t kGtPgEnableSampler = 1U << 2;
+constexpr uint32_t kGtPgEnableAllVcs = 0x7FFFFU;
+inline uint32_t gtPgEnableForVcs(unsigned vcsCount) {
+	uint32_t pg = kGtPgEnableRender | kGtPgEnableMedia | kGtPgEnableSampler;
+	if (vcsCount > 8U) vcsCount = 8U;
+	for (unsigned n = 0; n < vcsCount; ++n)
+		pg |= (1U << (3U + 2U * n)) | (1U << (4U + 2U * n));
+	return pg;
+}
+inline bool gtPerfLimitReasonOther(uint32_t reasons) { return reasons & (1U << 8); }
 
 inline int32_t decodeTjMaxC(uint64_t tempTargetMsr) {
 	const int32_t tj = static_cast<int32_t>((tempTargetMsr >> 16) & 0xFFULL);
@@ -460,6 +486,7 @@ bool xePmFenceKickEnabled();
 void xePmRecordFenceMiss();
 void xePmRecordFenceKick();
 void xePmRecordGtFreqMhz(uint32_t mhz);
+void xePmRecordGtActualMhz(uint32_t mhz);
 #endif
 
 #endif // KERN_XEPM_HPP

@@ -62,11 +62,12 @@ struct TGLDPAltLaneEnable {
 struct TGLDPAltSignal {
  // PHY coefficients address physical lanes, unlike DFLEXDPMLE. Restrict
  // writes to the FIA-assigned lanes; the other pair can belong to USB.
+ // Rate 30 (HBR3) reuses the HBR2 table, as in Linux tgl_get_dkl_buf_trans().
  template<typename Access>
  static bool program(uint32_t mask,uint32_t lanes,uint32_t rate,
                      uint32_t swing,uint32_t emphasis,Access access) {
   if(!mask || mask>15 || (lanes!=1 && lanes!=2 && lanes!=4) ||
-     (rate!=6 && rate!=10 && rate!=20) || swing>3 || emphasis>3 || swing+emphasis>3)return false;
+     (rate!=6 && rate!=10 && rate!=20 && rate!=30) || swing>3 || emphasis>3 || swing+emphasis>3)return false;
   unsigned count=0;for(unsigned bit=0;bit<4;++bit)count+=(mask>>bit)&1;
   if(count<lanes)return false;
   static const uint32_t table[10][3] {

@@ -31,6 +31,9 @@ assert "XELP::decodeRPCaps(io.read(0x145998), tglG4RPCaps)" in SOURCE
 assert "XELP::isTGLB0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden())" in SOURCE
 assert "TGLG4B0WorkaroundsReady" in SOURCE
 assert "TGLGSYNC::needsInitialize(" in SOURCE
+assert "TGLGSYNC::needsRetentionSample(" in SOURCE
+# A 256-submit sample lets 255 exec lists out after RC6 clears bit 2.
+assert "gsyncSeq & 255" not in SOURCE
 for token in ("eus = 48", "dss = 3", "nativeSubslices = 6", "l3Banks = 6",
               "urbKiB = 384", "l3CacheKiB = 2880",
               "platformID = 0x9A780000", "donorPlatformID = 0x9A490000"):

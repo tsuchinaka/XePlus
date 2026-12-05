@@ -46,4 +46,18 @@ int main() {
  assert(needsInitialize(true, 500, false, 2, 1));   // wake/reset bumped generation 1 -> 2
  assert(!needsInitialize(true, 501, false, 2, 2));  // re-applied on gen 2, inhibited again
  assert(!needsInitialize(false, 0, true, 1, UINT64_MAX));
+ // Idle retention: never confirmed, a backwards clock, or a gap long enough
+ // for RC6 must sample. A shorter gap must not, or the hot path reads MMIO
+ // on every submit. A zero gap samples any elapsed time, including equality.
+ assert(RetentionGapNs==2000000);
+ const uint64_t last=1000, gap=RetentionGapNs;
+ assert(needsRetentionSample(0, 0, gap));
+ assert(needsRetentionSample(last+gap, 0, gap));
+ assert(needsRetentionSample(last-1, last, gap));
+ assert(!needsRetentionSample(last, last, gap));
+ assert(!needsRetentionSample(last+gap-1, last, gap));
+ assert(needsRetentionSample(last+gap, last, gap));
+ assert(needsRetentionSample(last+gap+1, last, gap));
+ assert(needsRetentionSample(last, last, 0));
+ assert(needsRetentionSample(last+1, last, 0));
 }

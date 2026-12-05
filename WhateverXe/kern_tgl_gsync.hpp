@@ -14,6 +14,14 @@ inline bool needsInitialize(bool ready,uint32_t submitOrdinal,bool starting,
                             uint64_t resetGeneration,uint64_t appliedGeneration) {
  return ready && ((submitOrdinal==0 && starting) || resetGeneration!=appliedGeneration);
 }
+// RC6 can clear bit 2 without a CSB reset. Two milliseconds is long enough
+// that a busy burst does not read MMIO on every submit, and short enough
+// that the first submit after idle re-checks before its exec list goes out.
+constexpr uint64_t RetentionGapNs=2000000;
+inline bool needsRetentionSample(uint64_t nowNs,uint64_t lastConfirmNs,uint64_t gapNs) {
+ if(!lastConfirmNs || nowNs<lastConfirmNs)return true;
+ return nowNs-lastConfirmNs>=gapNs;
+}
 template<class Read,class Write>
 Result apply(bool admitted,bool awake,bool initialize,Read read,Write write) {
  Result r;

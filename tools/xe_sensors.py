@@ -13,6 +13,7 @@ FLAG_PKG_TEMP = 1 << 0
 FLAG_CORE_TEMP = 1 << 1
 FLAG_RAPL = 1 << 2
 FLAG_HYBRID = 1 << 3
+FLAG_GT_ACTUAL = 1 << 4
 
 
 def read_snapshot():
@@ -31,6 +32,7 @@ def read_snapshot():
         "ia_energy": vals[7],
         "gt_energy": vals[8],
         "gt_freq_mhz": vals[9],
+        "gt_actual_mhz": vals[11],
         "core_type": vals[10],
         "ts_ns": vals[12],
     }
@@ -59,7 +61,10 @@ def sample_once(interval_s):
         gt_w = delta_u32(s2["gt_energy"], s1["gt_energy"]) * unit_j / dt
         parts.append(f"Power: Pkg {pkg_w:.2f}W | CPU {ia_w:.2f}W | GPU {gt_w:.2f}W")
 
-    parts.append(f"GT req {s2['gt_freq_mhz']} MHz")
+    gt = f"GT req {s2['gt_freq_mhz']} MHz"
+    if s2["flags"] & FLAG_GT_ACTUAL and s2.get("gt_actual_mhz"):
+        gt += f" · act {s2['gt_actual_mhz']} MHz"
+    parts.append(gt)
     if s2["flags"] & FLAG_HYBRID:
         parts.append("CPU: Hybrid")
     return "  |  ".join(parts)

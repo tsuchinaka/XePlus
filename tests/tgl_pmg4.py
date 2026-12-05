@@ -261,6 +261,22 @@ int main() {
 		assert(XEPM::decodeTjMaxC(0x00640000ULL) == 100);
 		assert(XEPM::decodeTjMaxC(0x00690000ULL) == 105);
 		assert(XEPM::decodeTjMaxC(0ULL) == 100); // fallback when invalid
+		// RPSTAT1 actual GT clock: [19:11] in 50/3 MHz units, sane range only
+		assert(XEPM::decodeGtActualMhz((75U << 11)) == 1250U); // RP0
+		assert(XEPM::decodeGtActualMhz((57U << 11)) == 950U);
+		assert(XEPM::decodeGtActualMhz((3U << 11)) == 50U);
+		assert(XEPM::decodeGtActualMhz((2U << 11)) == 0U);
+		assert(XEPM::decodeGtActualMhz(0U) == 0U);
+		// PG_ENABLE is observed, not programmed. 0x7FFFF is every VCS, not this G4.
+		assert(XEPM::gtPgEnableForVcs(0) == 0x7U);
+		assert(XEPM::gtPgEnableForVcs(1) == 0x1FU);
+		assert(XEPM::gtPgEnableForVcs(8) == XEPM::kGtPgEnableAllVcs);
+		assert(XEPM::gtPgEnableForVcs(9) == 0x7FFFFU);
+		assert(XEPM::gtPgEnableForVcs(1) != XEPM::kGtPgEnableAllVcs);
+		assert(XEPM::gtPerfLimitReasonOther(0x01000100U));
+		assert(XEPM::gtPerfLimitReasonOther(0x29000100U));
+		assert(!XEPM::gtPerfLimitReasonOther(0U));
+		assert(XEPM::decodeGtActualMhz((121U << 11)) == 0U);
 		int32_t tempC = 0;
 		assert(!XEPM::decodeThermalTempC(0x00280000ULL, 100, tempC)); // bit 31 invalid
 		assert(XEPM::decodeThermalTempC((1ULL << 31) | (40ULL << 16), 100, tempC) && tempC == 60);

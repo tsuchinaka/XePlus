@@ -7,8 +7,18 @@ enum class Client { None, Compiler, WebKitGPU };
 // Identity comes from the running process's kernel code-signing state, never
 // Info.plist, a basename, or caller-provided metadata. Safari updates and moves
 // must not require enumerating executable locations.
-inline bool webKitGPU(const char *identity, bool platformBinary, bool valid) {
-    return platformBinary && valid && identity && !strcmp(identity, "com.apple.WebKit.GPU");
+inline bool webKitGPU(const char *identity, bool platformBinary, bool valid,
+                      const char *executablePath = nullptr) {
+    if (!valid || !identity) return false;
+    if (platformBinary && !strcmp(identity, "com.apple.WebKit.GPU")) return true;
+    // Orion embeds WebKit in its own signed process, not a platform binary.
+    // Same exact-identity contract as the system GPU process.
+    if (!strcmp(identity, "com.kagi.kagimacOS")) return true;
+    // Orion's bundled GPU service keeps the system identifier but is signed
+    // by Kagi. Admit only that exact binary location inside Orion.app, so
+    // identifier spoofing from any other path still fails.
+    return !strcmp(identity, "com.apple.WebKit.GPU") && executablePath &&
+        strstr(executablePath, "/Orion.app/Contents/Frameworks/WebKit.framework/");
 }
 inline bool service(const char *path, Client client = Client::Compiler) {
     // Compiler access keeps its original exact-path contract. WebKit has no
@@ -40,7 +50,8 @@ inline Client clientForFile(const char *path, bool executable) {
     constexpr const char va[] = "/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/";
     if (!strncmp(path, va, sizeof(va)-1)) {
         path += sizeof(va)-1;
-        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") || !strcmp(path, "P") ?
+        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") ||
+            !strcmp(path, "P") || !strcmp(path, "V9") ?
             Client::WebKitGPU : Client::None;
     }
     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";

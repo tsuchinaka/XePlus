@@ -31,22 +31,32 @@ int main() {
     const char *web = "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";
     const char *metal = "/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService";
     const std::string va = "/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/";
-    for (auto name : {"AppleIntelTGLGraphicsVADriver", "TGLVA", "P"}) {
+    for (auto name : {"AppleIntelTGLGraphicsVADriver", "TGLVA", "P", "V9"}) {
         assert(clientForFile((va+name).c_str(), true) == Client::WebKitGPU);
         assert(clientForFile(("/System/Volumes/Data"+va+name).c_str(), true) == Client::WebKitGPU);
         assert(clientForFile((va+name).c_str(), false) == Client::None);
     }
     for (auto name : {"", "other", "TGLVA.old", "p", "PP", "P.old", "../MacOS/P", "../Info.plist"})
         assert(clientForFile((va+name).c_str(), true) == Client::None);
-    // Same signing identifier alone is not authority: both kernel trust and
-    // current signature validity are required. Other Apple services are denied.
+    // Same signing identifier alone is not authority: signature validity is
+    // always required; the platform GPU process also needs kernel trust.
+    // Orion is the one signed third-party WebKit embedder admitted.
     for (const char *identity : {static_cast<const char *>(nullptr), "", "com.apple.WebKit.GPU",
         "com.apple.WebKit.GPU.extra", "com.apple.WebKit.WebContent",
-        "com.apple.WebKit.Networking", "com.apple.Safari", "MTLCompilerService"}) {
+        "com.apple.WebKit.Networking", "com.apple.Safari", "MTLCompilerService",
+        "com.kagi.kagimacOS", "com.kagi.kagimacOS.extra"}) {
         for (bool platform : {false, true}) for (bool valid : {false, true})
             assert(webKitGPU(identity, platform, valid) ==
-                (identity && std::string(identity) == "com.apple.WebKit.GPU" && platform && valid));
+                (identity && valid && ((platform && std::string(identity) == "com.apple.WebKit.GPU") ||
+                                        std::string(identity) == "com.kagi.kagimacOS")));
     }
+    // Orion's bundled GPU service: system identifier, Kagi signature, admitted
+    // only from its exact location inside Orion.app.
+    assert(webKitGPU("com.apple.WebKit.GPU", false, true,
+        "/Applications/Orion.app/Contents/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU.Orion"));
+    assert(!webKitGPU("com.apple.WebKit.GPU", false, true, "/tmp/com.apple.WebKit.GPU"));
+    assert(!webKitGPU("com.apple.WebKit.GPU", false, false,
+        "/Applications/Orion.app/Contents/Frameworks/WebKit.framework/x"));
     // No path-only fallback, including formerly accepted OS/App Cryptex roots,
     // updated/staged layouts, and arbitrary relocated or renamed copies.
     for (const char *root : {"", "/System/Volumes/Preboot/Cryptexes/OS",

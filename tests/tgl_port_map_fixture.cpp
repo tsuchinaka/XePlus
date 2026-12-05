@@ -53,7 +53,7 @@ struct PortFixture {
 };
 int main() {
  for(uint32_t mask=0;mask<17;++mask)for(uint32_t lanes:{1U,2U,4U})
- for(uint32_t rate:{6U,10U,20U})for(unsigned swing=0;swing<4;++swing)for(unsigned pre=0;pre<4;++pre) {
+ for(uint32_t rate:{6U,10U,20U,30U})for(unsigned swing=0;swing<4;++swing)for(unsigned pre=0;pre<4;++pre) {
   uint32_t regs[6],touched=0;for(auto &v:regs)v=0xA5CFFFFF;
   auto access=[&](uint32_t index,bool write,uint32_t &value) {
    assert(index>=0x42 && index<=0x47);unsigned i=index-0x42;
@@ -80,7 +80,8 @@ int main() {
  unsigned calls=0;
  auto fail=[&](uint32_t,bool,uint32_t &){++calls;return false;};
  assert(!TGLDPAltSignal::program(12,2,10,0,0,fail) && calls==1);
- assert(!TGLDPAltSignal::program(12,2,30,0,0,fail) && calls==1);
+ assert(!TGLDPAltSignal::program(12,2,30,0,0,fail) && calls==2); // HBR3 accepted (same table as HBR2, as in Linux)
+ assert(!TGLDPAltSignal::program(12,2,40,0,0,fail) && calls==2);
  auto mismatch=[](uint32_t,bool write,uint32_t &v){if(!write)v=0;return true;};
  assert(!TGLDPAltSignal::program(12,2,10,0,0,mismatch));
  for(uint32_t ddi=0;ddi<10;++ddi)for(uint32_t lanes=0;lanes<6;++lanes) {
