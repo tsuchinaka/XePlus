@@ -4,7 +4,7 @@ from pathlib import Path
 import os,re,subprocess,tempfile,sys
 r=Path(__file__).resolve().parents[1];s=(r/'WhateverXe/kern_xe.cpp').read_text()
 wrapper='\n'.join(re.search(r'(?:uint32_t|void) XE::'+name+r'\(.*?\n\}',s,re.S).group() for name in ['tglApplyPanelTiming','wrapTGLPanelConfig','wrapTGLPanelTiming'])
-start=s[s.index(' // A reused controller address'):s.index(' if (checkKernelArgument("-disablegfxfirmware")) {',s.index(' // A reused controller address'))]
+start=s[s.index(' // A reused controller address'):s.index(' if (tglHostSchedRequested()) {',s.index(' // A reused controller address'))]
 install=s[s.index('    // PANEL_TIMING_INSTALL:'):s.index('    // PANEL_TIMING_INSTALL_END')]
 entry=re.search(r'entry\[\]=\{([^}]+)',install).group(1)
 call=re.search(r'call\[\]=\{([^}]+)',install).group(1)

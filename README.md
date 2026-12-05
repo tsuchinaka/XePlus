@@ -37,11 +37,11 @@ All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless 
 
 1. Add **Lilu 1.7.2+**, `XePlus.kext` (after Lilu), [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor/releases/latest), and `AMFIAnchorInjector.kext` to OpenCore. Do not load WhateverGreen or WhateverXe alongside it.
 2. Set `csr-active-config` to `03080000` (`0x803`).
-3. Add required `boot-args`:
+3. On Tiger Lake-U/H laptops (`8086:9A78` / `9A49`), **3D acceleration (`-allow3d`), host scheduling (`-disablegfxfirmware`), and the power profile + `TGLFenceKick` (`-wex-pmg4`) are now enabled automatically** (opt-out with `-wex-noaccel`, `-wex-guc`, `-wex-no-pmg4`). Optional `boot-args`:
    ```text
-   -allow3d -disablegfxfirmware
+   -wex-tgl-edp-keep
    ```
-   Optional on HP 240 G8 / Tiger Lake laptops: `-wex-tgl-edp-keep` (keeps firmware eDP mode if the internal screen goes black at boot), `-wex-pmg4` (power profile), `-wex-no-edp` (desktops/mini PCs with no internal panel).
+   Use `-wex-tgl-edp-keep` if the internal eDP panel goes black at boot, `-wex-vp9` if you installed an optional VP9 VA library, `-wex-no-edp` on desktops/mini PCs with no internal panel, or `-allow3d -disablegfxfirmware` if testing Alder Lake-N.
 4. Set **DVMT Pre-Allocated** to `96MB` in BIOS. If locked at `60MB`, add `-igfxdvmt` and set `framebuffer-patch-enable = 01000000` and `framebuffer-stolenmem = 0000C003` on `IGPU`.
 5. Boot macOS, install the matching [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics/releases) (`0.0.1`) package, and reboot.
 

@@ -476,10 +476,22 @@ inline bool isValidGpuMinMhz(int mhz) {
 	return mhz == 0 || (mhz >= 100 && mhz <= 1250);
 }
 
+// Decode CPUID leaf 1 EAX and match Intel Tiger Lake-U (0x8C) / Tiger Lake-H (0x8D).
+constexpr bool isTigerLakeCpu(uint32_t cpuid1Eax) {
+	const uint32_t baseFamily = (cpuid1Eax >> 8) & 0xFU;
+	const uint32_t extFamily  = (cpuid1Eax >> 20) & 0xFFU;
+	const uint32_t family     = (baseFamily == 0xFU) ? (baseFamily + extFamily) : baseFamily;
+	const uint32_t baseModel  = (cpuid1Eax >> 4) & 0xFU;
+	const uint32_t extModel   = (cpuid1Eax >> 16) & 0xFU;
+	const uint32_t model      = (baseFamily == 6U || baseFamily == 0xFU) ? ((extModel << 4) | baseModel) : baseModel;
+	return family == 6U && (model == 0x8CU || model == 0x8DU);
+}
+
 } // namespace XEPM
 
 #ifdef KERNEL
 class KernelPatcher;
+bool xePmEnabled();
 void xePmInstall(KernelPatcher &patcher);
 int  xePmGpuMinMhz();
 bool xePmFenceKickEnabled();

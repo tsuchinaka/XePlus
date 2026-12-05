@@ -12385,15 +12385,83 @@ __attribute__((noinline)) static void tglInstallG4CapsPatches(
 	}
 }
 
+static inline bool tglAllow3DRequested() {
+	return checkKernelArgument("-allow3d") || !checkKernelArgument("-wex-noaccel");
+}
+
+static inline bool tglHostSchedRequested() {
+	return checkKernelArgument("-disablegfxfirmware") || !checkKernelArgument("-wex-guc");
+}
+
+__attribute__((noinline)) static void tglInstallAutoBootArgPatches(
+	KernelPatcher &patcher, mach_vm_address_t address, size_t size,
+	bool allow3d, bool hostSched) {
+	if (allow3d && size > 0x23A1A) {
+		static const uint8_t loadArg[] {0x48,0x8D,0x3D,0x17,0x0B,0x07,0x00,0xBA,0x04,0x00,0x00,0x00};
+		static const uint8_t branch[]  {0x85,0xC0,0x0F,0x84,0x52,0x02,0x00,0x00};
+		static const uint8_t nops[]    {0x90,0x90,0x90,0x90,0x90,0x90};
+		bool ok=false;
+		auto *site=reinterpret_cast<uint8_t *>(address+0x23A14);
+		if (!memcmp(reinterpret_cast<const void *>(address+0x23A01),loadArg,sizeof(loadArg)) &&
+		    !memcmp(reinterpret_cast<const void *>(address+0x23A12),branch,sizeof(branch))) {
+			if (MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)==KERN_SUCCESS) {
+				memcpy(site,nops,sizeof(nops));
+				MachInfo::setKernelWriting(false,KernelPatcher::kernelWriteLock);
+				ok=!memcmp(site,nops,sizeof(nops));
+			}
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLAutoAllow3DReady",ok);
+		patcher.clearError();
+	}
+	if (hostSched && size > 0x27ADD) {
+		static const uint8_t loadArg[] {0x48,0x8D,0x3D,0x8F,0xD5,0x06,0x00,0xBA,0x04,0x00,0x00,0x00};
+		static const uint8_t branch[]  {0x85,0xC0,0x74,0x34};
+		static const uint8_t nops[]    {0x90,0x90};
+		bool ok=false;
+		auto *site=reinterpret_cast<uint8_t *>(address+0x27ADB);
+		if (!memcmp(reinterpret_cast<const void *>(address+0x27AC8),loadArg,sizeof(loadArg)) &&
+		    !memcmp(reinterpret_cast<const void *>(address+0x27AD9),branch,sizeof(branch))) {
+			if (MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)==KERN_SUCCESS) {
+				memcpy(site,nops,sizeof(nops));
+				MachInfo::setKernelWriting(false,KernelPatcher::kernelWriteLock);
+				ok=!memcmp(site,nops,sizeof(nops));
+			}
+		}
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLAutoHostSchedReady",ok);
+		patcher.clearError();
+	}
+}
+
+__attribute__((noinline)) static void tglInstallFBAutoHostSchedPatch(
+	KernelPatcher &patcher, mach_vm_address_t address, size_t size) {
+	if (!tglHostSchedRequested() || size <= 0x41A14) return;
+	static const uint8_t loadArg[] {0x48,0x8D,0x3D,0xFC,0x7B,0x06,0x00,0xBA,0x04,0x00,0x00,0x00};
+	static const uint8_t branch[]  {0x85,0xC0,0x74,0x18};
+	static const uint8_t nops[]    {0x90,0x90};
+	bool ok=false;
+	auto *site=reinterpret_cast<uint8_t *>(address+0x41A12);
+	if (!memcmp(reinterpret_cast<const void *>(address+0x419FF),loadArg,sizeof(loadArg)) &&
+	    !memcmp(reinterpret_cast<const void *>(address+0x41A10),branch,sizeof(branch))) {
+		if (MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)==KERN_SUCCESS) {
+			memcpy(site,nops,sizeof(nops));
+			MachInfo::setKernelWriting(false,KernelPatcher::kernelWriteLock);
+			ok=!memcmp(site,nops,sizeof(nops));
+		}
+	}
+	IORegistryEntry::getRegistryRoot()->setProperty("TGLFBAutoHostSchedReady",ok);
+	patcher.clearError();
+}
+
 __attribute__((noinline)) static void tglInstallStabilityAndFencePatches(
 	KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size,
 	bool autoNoCCS,
 	void (*ctxWrap)(void *), mach_vm_address_t &orgCtxFree,
 	void (*taskWrap)(void *), mach_vm_address_t &orgTaskFree) {
-	// Opt-in (-wex-pmg4) IOAccelFenceMachine missed flush-notify re-check (#130):
-	// eliminates 100-125 ms Metal/Vulkan/WebGL command-buffer completion spikes
+	// IOAccelFenceMachine missed flush-notify re-check (#130): enabled under
+	// xePmEnabled() (default on Tiger Lake-U/H or opt-in -wex-pmg4, opt-out -wex-no-pmg4).
+	// Eliminates 100-125 ms Metal/Vulkan/WebGL command-buffer completion spikes
 	// when PIPE_CONTROL Notify beats the GPU stamp write to CPU-visible RAM.
-	if (checkKernelArgument("-wex-pmg4") && size > 0x3AF80) {
+	if (xePmEnabled() && size > 0x3AF80) {
 		static const uint8_t fnPrologue[] {0x55,0x48,0x89,0xE5,0x53,0x48,0x83,0xE4,0xC0,0x48,0x81,0xEC,0x80,0x00,0x00,0x00};
 		static const uint8_t csAccelLd[]  {0x48,0x8B,0x7F,0x10};
 		static const uint8_t evSrcCall[]  {0x48,0x8B,0x7B,0x60,0x48,0x8B,0x07,0x31,0xF6,0x31,0xD2,0x31,0xC9,0xFF,0x90,0xE0,0x01,0x00,0x00};
@@ -12545,7 +12613,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// Native -allow3d passes the first development-ID filter; the second
 			// SKU selector must admit this hardware without spoofing its PCI ID.
 			bool skuReady = false;
-			if (tglAcceleratorRequested && checkKernelArgument("-allow3d")) {
+			if (tglAcceleratorRequested && tglAllow3DRequested()) {
+				tglInstallAutoBootArgPatches(patcher,address,size,true,tglHostSchedRequested());
 				static const uint8_t find[] {0x81,0xFF,0x86,0x80,0x48,0x9A,0x74,0x25};
 				uint8_t replace[] {0x81,0xFF,0x86,0x80,0x49,0x9A,0x74,0x25};
 				replace[4]=tglDeviceId&0xFF;replace[5]=tglDeviceId>>8;
@@ -12669,7 +12738,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLURBBankTopologyReady",urbReady);
 			tglInstallG4CapsPatches(patcher,currentGraphics,index,address,size,g4URB,urbReady,tglG4RPCaps,tglG4RPCapsReady);
-			const bool autoNoCCS=!adlnDetected && checkKernelArgument("-disablegfxfirmware") &&
+			const bool autoNoCCS=!adlnDetected && tglHostSchedRequested() &&
 				(XELP::kernelOS(version)==XELP::OS::Sequoia || XELP::kernelOS(version)==XELP::OS::Tahoe) &&
 				XELP::isTGLB0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden());
 			tglInstallStabilityAndFencePatches(
@@ -12945,7 +13014,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			tglHoldRenderWake=checkKernelArgument("-wex-tgl-hold-render-wake");
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLDiagEnabled",tglDiagEnabled);
 			bool hostOK=true;
-			if (checkKernelArgument("-disablegfxfirmware")) {
+			if (tglHostSchedRequested()) {
 				KernelPatcher::RouteRequest host[] {
 					{"__ZN17IGInterruptBridge6enableEv",wrapTGLHostIRQEnable,orgTGLHostIRQEnable},
 					{"__ZN17IGInterruptBridge16enableInterruptsEv",wrapTGLHostIRQClassEnable,orgTGLHostIRQClassEnable},
@@ -13228,7 +13297,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// notification selection, packet lengths and the preceding CS stall.
 			const bool tahoeTrialScope=!adlnDetected && checkKernelArgument("-disablegfxfirmware") &&
 				(XELP::kernelOS(version)==XELP::OS::Tahoe);
-			const bool tglG4B0Workarounds=!adlnDetected && checkKernelArgument("-disablegfxfirmware") &&
+			const bool tglG4B0Workarounds=!adlnDetected && tglHostSchedRequested() &&
 				(XELP::kernelOS(version)==XELP::OS::Sequoia || XELP::kernelOS(version)==XELP::OS::Tahoe) &&
 				XELP::isTGLB0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden());
 			const bool completionCacheRequested=tahoeTrialScope && !(tglTahoeDisabledTrials&1);
@@ -13491,7 +13560,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// that one stamp without the retry path. Other engines and failed
 			// resets keep the single-pass reset/account/resume contract.
 			// Select by firmware mode and exact donor ABI, not host OS or machine.
-			const bool recoveryRequested=checkKernelArgument("-disablegfxfirmware");
+			const bool recoveryRequested=tglHostSchedRequested();
 			bool recoveryOK=!recoveryRequested;
 			if (recoveryRequested) {
 				const char *recovery="__ZN18IGAccelFIFOChannel22resetHardwareAndReplayEv";
@@ -13998,8 +14067,9 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
    }
    // Diagnostic A/B: omit only r285's host frequency callback; retain HiZ and GUI fixes.
    // Default behavior is unchanged. Remove the argument to restore frequency control.
-   if(tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware") &&
+   if(tglAcceleratorRequested && tglHostSchedRequested() &&
       !checkKernelArgument("-wex-no-host-rps")) {
+    tglInstallFBAutoHostSchedPatch(patcher,address,size);
     const bool ready=xelpInstallHostRPS(patcher,index,address,size);
     IORegistryEntry::getRegistryRoot()->setProperty("TGLHostRPSReady",ready);
     patcher.clearError();
@@ -14177,7 +14247,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGHDCP1ObservationsRouted", routed);
 				patcher.clearError();
 			}
-			if (checkKernelArgument("-disablegfxfirmware")) {
+			if (tglHostSchedRequested()) {
 				KernelPatcher::RouteRequest irq[] {
 					{"__ZN31AppleIntelFramebufferController18hwEnableInterruptsEv",wrapTGLFBEnableIRQ,orgTGLFBEnableIRQ},
 					{"__ZN31AppleIntelFramebufferController13setupWorkLoopEP10IOWorkLoop",wrapTGLFBSetupIRQ,orgTGLFBSetupIRQ}
@@ -15727,7 +15797,7 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
 
  // r88: use the native provider-workloop mode so IRQ registration does not
  // depend on a WindowServer framebuffer open after accelerator startup.
- if (callbackXE->tglAcceleratorRequested && checkKernelArgument("-disablegfxfirmware")) {
+ if (callbackXE->tglAcceleratorRequested && tglHostSchedRequested()) {
   auto old=OSDynamicCast(OSDictionary,that->getProperty("FeatureControl"));
   auto features=old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
   auto mode=OSNumber::withNumber(0ULL,32);
@@ -15741,7 +15811,7 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  callbackXE->tglPanelTimingBIOSValid=false;
  callbackXE->adlsPanelPWM={};
 	callbackXE->tglObservationController = that;
- if (checkKernelArgument("-disablegfxfirmware")) {
+ if (tglHostSchedRequested()) {
   auto live=OSSerializer::forTarget(nullptr,tglIRQLiveSerialize);
   if (live) {IORegistryEntry::getRegistryRoot()->setProperty("TGLIRQLive",live);live->release();}
   auto vm=OSSerializer::forTarget(nullptr,tglVMSerialize);
@@ -15903,7 +15973,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	auto bar = pci ? pci->getDeviceMemoryWithRegister(0x10) : nullptr;
 	__atomic_store_n(&callbackXE->tglAcceleratorOwner,that,__ATOMIC_RELEASE);
 	callbackXE->tglAcceleratorBARSize = bar ? bar->getLength() : 0;
-	if (checkKernelArgument("-disablegfxfirmware")) {
+	if (tglHostSchedRequested()) {
   tglHost.startingOwner=that;
   // One fixed capture per boot. Never reset slots while an older callback
   // can finish. Functional startup checks do not depend on capture capacity.
