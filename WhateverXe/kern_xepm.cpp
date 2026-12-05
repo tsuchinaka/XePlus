@@ -661,8 +661,18 @@ void xePmRecordGtActualMhz(uint32_t mhz) {
 		__atomic_store_n(&gXpGtActualMhz, mhz, __ATOMIC_RELAXED);
 }
 
+bool xePmEnabled() {
+	if (checkKernelArgument("-wex-no-pmg4"))
+		return false;
+	if (checkKernelArgument("-wex-pmg4"))
+		return true;
+	uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+	xpCpuid(0x01, eax, ebx, ecx, edx);
+	return XEPM::isTigerLakeCpu(eax);
+}
+
 void xePmInstall(KernelPatcher &patcher) {
-	if (!checkKernelArgument("-wex-pmg4"))
+	if (!xePmEnabled())
 		return;
 
 	uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;

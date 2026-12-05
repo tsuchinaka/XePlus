@@ -12457,10 +12457,11 @@ __attribute__((noinline)) static void tglInstallStabilityAndFencePatches(
 	bool autoNoCCS,
 	void (*ctxWrap)(void *), mach_vm_address_t &orgCtxFree,
 	void (*taskWrap)(void *), mach_vm_address_t &orgTaskFree) {
-	// Opt-in (-wex-pmg4) IOAccelFenceMachine missed flush-notify re-check (#130):
-	// eliminates 100-125 ms Metal/Vulkan/WebGL command-buffer completion spikes
+	// IOAccelFenceMachine missed flush-notify re-check (#130): enabled under
+	// xePmEnabled() (default on Tiger Lake-U/H or opt-in -wex-pmg4, opt-out -wex-no-pmg4).
+	// Eliminates 100-125 ms Metal/Vulkan/WebGL command-buffer completion spikes
 	// when PIPE_CONTROL Notify beats the GPU stamp write to CPU-visible RAM.
-	if (checkKernelArgument("-wex-pmg4") && size > 0x3AF80) {
+	if (xePmEnabled() && size > 0x3AF80) {
 		static const uint8_t fnPrologue[] {0x55,0x48,0x89,0xE5,0x53,0x48,0x83,0xE4,0xC0,0x48,0x81,0xEC,0x80,0x00,0x00,0x00};
 		static const uint8_t csAccelLd[]  {0x48,0x8B,0x7F,0x10};
 		static const uint8_t evSrcCall[]  {0x48,0x8B,0x7B,0x60,0x48,0x8B,0x07,0x31,0xF6,0x31,0xD2,0x31,0xC9,0xFF,0x90,0xE0,0x01,0x00,0x00};
