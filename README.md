@@ -4,6 +4,8 @@
 
 A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7` base, released as **XePlus `0.0.1`**) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (`0.0.1`), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
 
+> **AI assistance:** AI wrote a lot of this. The diff was reviewed and the result was checked on real hardware before it was committed. If that ruins your day, the door is right there.
+
 > **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The OpenCore kext builds as `XePlus.kext` (`com.tsuchinaka.XePlus`, `0.0.1`), while keeping the `org.b00t0x.AppleIntelTGLCompat` provider ABI (`0.5.0`) so signed Graphics payloads continue working cleanly in AuxKC.
 
 [CHANGELOG](CHANGELOG.md)
