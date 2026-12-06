@@ -1,5 +1,6 @@
 #include "kern_xe.hpp"
 #include "kern_dsi_math.hpp"
+#include "kern_tgl_hdmi_audio.hpp"
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOMemoryDescriptor.h>
 
@@ -17,6 +18,7 @@ void XE::xelpReadFirmware(IOPCIDevice *pci) {
 void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
     // Wiring is needed by framebuffer-only profiles before Render is admitted.
     if(!pci || !profile.displayAdmitted())return;
+    TGLHDMIAudio::configure(pci,profile);
     // Registry IDs identify the physical owner for this boot without retaining
     // a borrowed DeviceInfo pointer. Never replace a valid early snapshot with
     // a later missing/reclaimed OpRegion, or reuse it for a different device.
