@@ -157,10 +157,29 @@ func loadedXePlusVersionViaKmutil() -> String? {
     return nil
 }
 
+func readSysctlInt32(_ name: String) -> Int32? {
+    var val: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    guard sysctlbyname(name, &val, &size, nil, 0) == 0 else { return nil }
+    return val
+}
+
+func profileDisplayName(_ id: Int32) -> String {
+    switch id {
+    case 0: return "Balanced"
+    case 1: return "Performance"
+    case 2: return "Quiet (750 MHz / 15W)"
+    case 3: return "GPU Focus"
+    case -1: return "Custom"
+    default: return "\(id)"
+    }
+}
+
 func xePlusInfo() -> (version: String, flags: [String: String]) {
     var version = "not loaded"
     var flags: [String: String] = [:]
-    let keys = ["TGLProgressWatchReady", "TGLGSYNCDisableReady", "TGLFenceKickReady",
+    let keys = ["TGLNoCCSReady", "TGLAutoHostSchedReady", "TGLResetDomainPollReady",
+                "TGLGSYNCDisableReady", "TGLFenceKickReady",
                 "TGLHostRPSReady", "TGLG4B0WorkaroundsReady", "TGLUnifiedMemReady"]
     let service = xePlusService()
     if service != IO_OBJECT_NULL {
@@ -240,9 +259,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let vulkan = VulkanProbe()
     private let metalDevice = MTLCreateSystemDefaultDevice()
     private static var cachedXePlusVersion: String?
+    private var cachedStaticLoaded = false
 
     private static let flagShortNames: [(key: String, short: String)] = [
-        ("TGLProgressWatchReady", "PW"),
+        ("TGLNoCCSReady", "NoCCS"),
+        ("TGLAutoHostSchedReady", "Auto"),
+        ("TGLResetDomainPollReady", "Reset"),
         ("TGLGSYNCDisableReady", "GSYNC"),
         ("TGLFenceKickReady", "Fence"),
         ("TGLHostRPSReady", "HostRPS"),
@@ -305,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let rows: [(key: String, name: String)] = [
             ("cpu", "CPU"), ("ram", "RAM"), ("temps", "Temps"), ("power", "Power"),
-            ("gt", "GPU"), ("xeplus", "XePlus"), ("flags", "Flags"),
+            ("gt", "GPU"), ("profile", "Profile"), ("xeplus", "XePlus"), ("flags", "Flags"),
             ("metal", "Metal"), ("vulkan", "Vulkan"),
         ]
         for row in rows {
@@ -348,14 +370,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func togglePopover() {
         guard let button = statusItem.button else { return }
         if popover.isShown { popover.performClose(nil) }
-        else { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
+        else {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            refresh(forceDetails: true)
+        }
     }
 
     @objc private func quitApp() { NSApp.terminate(nil) }
 
     private func set(_ key: String, _ value: String) { labels[key]?.stringValue = value }
 
-    private func refresh() {
+    private func loadStaticRowsOnce() {
+        guard !cachedStaticLoaded else { return }
+        cachedStaticLoaded = true
+        let info = xePlusInfo()
+        if Self.cachedXePlusVersion == nil { Self.cachedXePlusVersion = loadedXePlusVersionViaKmutil() }
+        set("xeplus", "XePlus \(Self.cachedXePlusVersion ?? info.version)")
+        let flagsText = Self.flagShortNames.map { f -> String in
+            let v = info.flags[f.key] ?? "?"
+            return "\(f.short) \(v == "Yes" ? "✓" : "✗")"
+        }.joined(separator: " · ")
+        set("flags", flagsText)
+        if let device = metalDevice {
+            set("metal", "\(device.name) · \(device.recommendedMaxWorkingSetSize / 1048576) MB")
+        } else { set("metal", "no device") }
+        if vulkan.available, let api = vulkan.apiVersion() {
+            set("vulkan", "\(api) · MoltenVK via \(vulkan.source)")
+        } else { set("vulkan", vulkan.available ? "enumerate failed" : "no MoltenVK found") }
+    }
+
+    private func refresh(forceDetails: Bool = false) {
+        loadStaticRowsOnce()
         // CPU % (recomputed at most every 0.9 s so a popover open cannot
         // turn a sub-tick delta into a spurious 100%).
         let now = Date()
@@ -369,15 +414,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastCpuCalc = now
         }
         let cpuText = lastCpuText
+        let showDetails = forceDetails || popover.isShown
+
+        // Sensors / GT (lightweight 56-byte sysctl needed for menu-bar title)
+        var gtTitle = "CPU \(cpuText)"
+        let sensorSample = readSensorData().map(decodeSensor)
+        if let s = sensorSample, s.gtActMhz > 0 {
+            gtTitle = "CPU \(cpuText) · \(s.gtActMhz)MHz"
+        }
+        statusItem.button?.title = gtTitle
+
+        if !showDetails {
+            if let s = sensorSample { prevSensor = s }
+            return
+        }
+
         set("cpu", cpuText)
-        // RAM
         if let ram = readRam() {
             set("ram", String(format: "%.1f / %.0f GiB (%.0f%%)", ram.usedBytes / 1073741824, ram.totalBytes / 1073741824, ram.usedBytes / ram.totalBytes * 100))
         } else { set("ram", "—") }
-        // Sensors / GT
-        var gtTitle = "CPU \(cpuText)"
-        if let data = readSensorData() {
-            let s = decodeSensor(data)
+
+        if let s = sensorSample {
             set("temps", "Pkg \(s.pkgTempC)° · Core \(s.coreTempC)° · TjMax \(s.tjMaxC)°C")
             var power = "—"
             if let p = prevSensor, s.energyShift > 0, s.tsNs > p.tsNs {
@@ -388,35 +445,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             set("power", power)
             prevSensor = s
-            if s.gtActMhz > 0 {
-                set("gt", "req \(s.gtReqMhz) · act \(s.gtActMhz) MHz")
-                gtTitle = "CPU \(cpuText) · \(s.gtActMhz)MHz"
+            let capSuffix: String
+            if let cap = readSysctlInt32("debug.xepm.gpu_max_mhz"), cap > 0 {
+                capSuffix = " (cap \(cap) MHz)"
             } else {
-                set("gt", "req \(s.gtReqMhz) MHz · act —")
+                capSuffix = ""
+            }
+            if s.gtActMhz > 0 {
+                set("gt", "req \(s.gtReqMhz) · act \(s.gtActMhz) MHz\(capSuffix)")
+            } else {
+                set("gt", "req \(s.gtReqMhz) MHz · act —\(capSuffix)")
             }
         } else {
-            set("temps", "sensors unavailable (boot with -wex-pmg4)")
+            set("temps", "sensors unavailable")
             set("power", "—")
             set("gt", "—")
         }
-        statusItem.button?.title = gtTitle
-        // XePlus
-        let info = xePlusInfo()
-        if Self.cachedXePlusVersion == nil { Self.cachedXePlusVersion = loadedXePlusVersionViaKmutil() }
-        set("xeplus", "XePlus \(Self.cachedXePlusVersion ?? info.version)")
-        let flagsText = Self.flagShortNames.map { f -> String in
-            let v = info.flags[f.key] ?? "?"
-            return "\(f.short) \(v == "Yes" ? "✓" : "✗")"
-        }.joined(separator: " · ")
-        set("flags", flagsText)
-        // Metal
-        if let device = metalDevice {
-            set("metal", "\(device.name) · \(device.recommendedMaxWorkingSetSize / 1048576) MB")
-        } else { set("metal", "no device") }
-        // Vulkan
-        if vulkan.available, let api = vulkan.apiVersion() {
-            set("vulkan", "\(api) · MoltenVK via \(vulkan.source)")
-        } else { set("vulkan", vulkan.available ? "enumerate failed" : "no MoltenVK found") }
+
+        if let prof = readSysctlInt32("debug.xepm.profile") {
+            set("profile", profileDisplayName(prof))
+        } else {
+            set("profile", "Balanced (legacy kext)")
+        }
     }
 }
 
