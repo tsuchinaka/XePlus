@@ -425,71 +425,60 @@ final class FlagChipView: NSView {
     }
 }
 
-final class StatusBarMetricView: NSView {
-    private let cpuLabel = NSTextField(labelWithString: "—%")
-    private let gpuLabel = NSTextField(labelWithString: "— MHz")
+func renderStatusBarImage(cpu: String, gpuMhz: UInt32?) -> NSImage {
+    let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+    let attrs: [NSAttributedString.Key: Any] = [
+        .font: font,
+        .foregroundColor: NSColor.black,
+    ]
+    let cpuStr = NSAttributedString(string: cpu, attributes: attrs)
+    let gpuText = gpuMhz.map { "\($0) MHz" } ?? "— MHz"
+    let gpuStr = NSAttributedString(string: gpuText, attributes: attrs)
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        translatesAutoresizingMaskIntoConstraints = false
+    let textWidth = max(cpuStr.size().width, gpuStr.size().width)
+    let leftPad: CGFloat = 4
+    let iconColW: CGFloat = 11
+    let gap: CGFloat = 3.5
+    let rightPad: CGFloat = 4
+    let width = max(66, ceil(leftPad + iconColW + gap + textWidth + rightPad))
+    let height: CGFloat = 22
 
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+    let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { _ in
         let symCfg = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .semibold)
-
-        func makeRow(_ symbol: String, _ label: NSTextField) -> NSStackView {
-            let iv = NSImageView()
-            iv.translatesAutoresizingMaskIntoConstraints = false
-            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-                .withSymbolConfiguration(symCfg) {
-                img.isTemplate = true
-                iv.image = img
+        func drawIcon(_ name: String, in rect: NSRect) {
+            guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(symCfg) else { return }
+            // Render solid black pixels so AppKit's template compositor tints cleanly in Light & Dark Mode.
+            let tinted = NSImage(size: base.size, flipped: false) { r in
+                base.draw(in: r)
+                NSColor.black.set()
+                r.fill(using: .sourceAtop)
+                return true
             }
-            iv.imageAlignment = .alignCenter
-            iv.widthAnchor.constraint(equalToConstant: 11).isActive = true
-            iv.heightAnchor.constraint(equalToConstant: 10).isActive = true
-
-            label.font = font
-            label.textColor = .labelColor
-            label.lineBreakMode = .byClipping
-
-            let row = NSStackView(views: [iv, label])
-            row.orientation = .horizontal
-            row.alignment = .centerY
-            row.spacing = 3.5
-            return row
+            let aspect = base.size.height > 0 ? base.size.width / base.size.height : 1.0
+            let drawH = min(rect.height, 9.5)
+            let drawW = min(rect.width, drawH * aspect)
+            let dest = NSRect(
+                x: rect.midX - drawW / 2.0,
+                y: rect.midY - drawH / 2.0,
+                width: drawW,
+                height: drawH
+            )
+            tinted.draw(in: dest, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
         }
 
-        let top = makeRow("cpu", cpuLabel)
-        let bottom = makeRow("display", gpuLabel)
+        let topIconRect = NSRect(x: leftPad, y: 1.5, width: iconColW, height: 9.5)
+        let botIconRect = NSRect(x: leftPad, y: 11.0, width: iconColW, height: 9.5)
+        drawIcon("cpu", in: topIconRect)
+        drawIcon("display", in: botIconRect)
 
-        let stack = NSStackView(views: [top, bottom])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = -1
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
-        ])
+        let textX = leftPad + iconColW + gap
+        cpuStr.draw(at: NSPoint(x: textX, y: 0.5))
+        gpuStr.draw(at: NSPoint(x: textX, y: 10.0))
+        return true
     }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    // Pass all mouse events straight through to NSStatusBarButton.
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    func update(cpu: String, gpuMhz: UInt32?) {
-        cpuLabel.stringValue = cpu
-        if let mhz = gpuMhz {
-            gpuLabel.stringValue = "\(mhz) MHz"
-        } else {
-            gpuLabel.stringValue = "— MHz"
-        }
-    }
+    img.isTemplate = true
+    return img
 }
 
 // MARK: - App
@@ -502,7 +491,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var statusItem: NSStatusItem!
-    private var statusMetricView: StatusBarMetricView!
     private var popover: NSPopover!
     private var timer: Timer?
 
@@ -563,17 +551,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.prohibited)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusMetricView = StatusBarMetricView(frame: .zero)
         if let button = statusItem.button {
             button.title = ""
-            button.image = nil
-            button.addSubview(statusMetricView)
-            NSLayoutConstraint.activate([
-                statusMetricView.leadingAnchor.constraint(equalTo: button.leadingAnchor),
-                statusMetricView.topAnchor.constraint(equalTo: button.topAnchor),
-                statusMetricView.bottomAnchor.constraint(equalTo: button.bottomAnchor),
-            ])
-            statusItem.length = max(66, ceil(statusMetricView.fittingSize.width))
+            button.imagePosition = .imageOnly
+            button.image = renderStatusBarImage(cpu: "—%", gpuMhz: nil)
             button.action = #selector(togglePopover)
             button.target = self
         }
@@ -1086,10 +1067,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let showDetails = forceDetails || popover.isShown
 
         let sensorSample = readSensorData().map(decodeSensor)
-        statusMetricView.update(cpu: lastCpuText, gpuMhz: sensorSample?.gtActMhz)
-        let targetW = max(66, ceil(statusMetricView.fittingSize.width))
-        if abs(statusItem.length - targetW) > 0.5 {
-            statusItem.length = targetW
+        if let button = statusItem.button {
+            let img = renderStatusBarImage(cpu: lastCpuText, gpuMhz: sensorSample?.gtActMhz)
+            button.image = img
         }
 
         if !showDetails {
