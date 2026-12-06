@@ -453,9 +453,9 @@ inline uint64_t computeHybridHwpRequest(
 }
 
 // Compute Gen12 HostRPS encoded frequency word (50 MHz policy units -> 16.67 MHz
-// hardware units at bits [31:23]) with an optional active-frame minimum MHz floor.
-// Preserves exact upstream tglHostRPSEncode behavior when minMhz <= 0.
-inline uint32_t applyGpuMinMhzFloor(uint32_t requested, uint32_t boost, uint32_t caps, int minMhz) {
+// hardware units at bits [31:23]) with optional active-frame min/max MHz bounds.
+// Preserves exact upstream tglHostRPSEncode behavior when minMhz <= 0 && maxMhz <= 0.
+inline uint32_t applyGpuFreqBounds(uint32_t requested, uint32_t boost, uint32_t caps, int minMhz, int maxMhz) {
 	const uint32_t lo = (caps >> 16) & 255U;
 	const uint32_t hi = caps & 255U;
 	if (!lo || lo > hi || hi > 85U)
@@ -466,12 +466,21 @@ inline uint32_t applyGpuMinMhzFloor(uint32_t requested, uint32_t boost, uint32_t
 		if (floorUnits > f)
 			f = floorUnits;
 	}
+	if (maxMhz > 0) {
+		const uint32_t capUnits = static_cast<uint32_t>(maxMhz / 50);
+		if (capUnits < f)
+			f = capUnits;
+	}
 	if (f < lo) f = lo;
 	if (f > hi) f = hi;
 	return (f * 3U) << 23;
 }
 
-// Validate live debug.xepm.gpu_min_mhz values (0 = stock/off, or 100..1250 MHz).
+inline uint32_t applyGpuMinMhzFloor(uint32_t requested, uint32_t boost, uint32_t caps, int minMhz) {
+	return applyGpuFreqBounds(requested, boost, caps, minMhz, 0);
+}
+
+// Validate live debug.xepm.gpu_min_mhz / gpu_max_mhz values (0 = stock/off, or 100..1250 MHz).
 inline bool isValidGpuMinMhz(int mhz) {
 	return mhz == 0 || (mhz >= 100 && mhz <= 1250);
 }
@@ -494,6 +503,7 @@ class KernelPatcher;
 bool xePmEnabled();
 void xePmInstall(KernelPatcher &patcher);
 int  xePmGpuMinMhz();
+int  xePmGpuMaxMhz();
 bool xePmFenceKickEnabled();
 void xePmRecordFenceMiss();
 void xePmRecordFenceKick();
