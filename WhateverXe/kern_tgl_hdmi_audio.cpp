@@ -22,6 +22,7 @@
 #include <Headers/kern_mach.hpp>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -71,10 +72,31 @@ static bool     gCodecProbed {};
 static uint64_t gDiscoverRec[8] {};
 static uint64_t gCvtRec[1 + 8 * 3] {};
 static uint32_t gPathRec[11] {};
-static uint32_t gAllPinsRec[6] {};
+static uint32_t gAllPinsRec[7] {};
 static uint32_t gPinRec[7] {};
 static uint32_t gEldRec[8] {};
 static uint32_t gRouteRec[13] {};
+static uint32_t gResetPub[9] {};
+static uint32_t gAllPinsPub[7] {};
+static uint32_t gPinPub[7] {};
+static uint32_t gEldPub[8] {};
+static uint32_t gRoutePub[13] {};
+static uint64_t gDiscoverPub[8] {};
+static bool     gHasResetPub {};
+static bool     gHasAllPinsPub {};
+static bool     gHasPinPub {};
+static bool     gHasEldPub {};
+static bool     gHasRoutePub {};
+static bool     gHasDiscoverPub {};
+
+static IOLock *gAudioLock {};
+static IOMemoryMap *gBar0Map {};
+static volatile uint8_t *gBar0Base {};
+
+static uint8_t  gPipeEdid[4][256] {};
+static uint32_t gPipeEdidLen[4] {};
+static uint32_t gPipeEldHash[4] {};
+static uint8_t  gPinHdmiMode[16] {};
 static uint8_t  gEdidCopy[256] {};
 static uint32_t gEdidLen {};
 static bool     gLastHdmiMode {true};
@@ -82,6 +104,24 @@ static bool     gLastHdmiMode {true};
 static void publishBytes(const char *key, const void *bytes, unsigned length) {
 	if (auto root = IORegistryEntry::getRegistryRoot())
 		root->setProperty(key, const_cast<void *>(bytes), length);
+}
+
+template <typename T, size_t N>
+static void publishIfChanged(const char *key, const T (&cur)[N], T (&prev)[N], bool &sent) {
+	if (!sent || memcmp(cur, prev, sizeof(cur)) != 0) {
+		memcpy(prev, cur, sizeof(cur));
+		sent = true;
+		publishBytes(key, cur, static_cast<unsigned>(sizeof(cur)));
+	}
+}
+
+static uint32_t fnv1a32(const uint8_t *buf, uint32_t len) {
+	uint32_t h = 2166136261U;
+	for (uint32_t i = 0; i < len; ++i) {
+		h ^= buf[i];
+		h *= 16777619U;
+	}
+	return h;
 }
 
 static void publishBool(const char *key, bool value) {
@@ -105,6 +145,42 @@ static IOPCIDevice *gpuOf(IOService *fb) {
 		if (auto pci = OSDynamicCast(IOPCIDevice, p)) return pci;
 	}
 	return gGpu;
+}
+
+static volatile uint8_t *gpuMmioBase(IOPCIDevice *pci) {
+	auto cached = __atomic_load_n(&gBar0Base, __ATOMIC_ACQUIRE);
+	if (cached) return cached;
+	IOPCIDevice *dev = pci ? pci : gGpu;
+	if (!dev || !gAudioLock) return nullptr;
+	IOLockLock(gAudioLock);
+	cached = gBar0Base;
+	if (!cached) {
+		if (auto map = dev->mapDeviceMemoryWithRegister(0x10U, kIOMapInhibitCache)) {
+			if (map->getLength() >= 0x70000U && map->getVirtualAddress()) {
+				gBar0Map = map;
+				cached = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+				__atomic_store_n(&gBar0Base, cached, __ATOMIC_RELEASE);
+			} else {
+				map->release();
+			}
+		}
+	}
+	IOLockUnlock(gAudioLock);
+	return cached;
+}
+
+static bool readPipeAndDdi(IOService *fb, uint32_t &outPipe, uint32_t &outDdi) {
+	if (!fb) return false;
+	auto pipeData = OSDynamicCast(OSData, fb->getProperty("AAPL,DisplayPipe"));
+	if (!pipeData || pipeData->getLength() < 4U) return false;
+	uint32_t pipe = 0;
+	memcpy(&pipe, pipeData->getBytesNoCopy(), 4U);
+	if (pipe > 3U) return false;
+	auto b = gpuMmioBase(gpuOf(fb));
+	if (!b) return false;
+	outPipe = pipe;
+	outDdi = *reinterpret_cast<volatile uint32_t *>(b + kRegTransDdiBase + kRegTransDdiStride * pipe);
+	return true;
 }
 
 // Find ONLY the Intel Display Audio IOHDACodecDevice child (never Realtek/analog).
@@ -185,7 +261,6 @@ static void repairFreqAndPinBuf(volatile uint8_t *base, uint32_t &freqBefore, ui
 
 static IOReturn wrapResetAudioController(void *self, bool arg1, bool arg2) {
 	gResetRec[0]++;
-	IOMemoryMap *barMap = nullptr;
 	volatile uint8_t *base = nullptr;
 	IOPCIDevice *hdef = self ? OSDynamicCast(IOPCIDevice, static_cast<IOService *>(self)->getProvider()) : nullptr;
 	bool woke = false;
@@ -193,43 +268,39 @@ static IOReturn wrapResetAudioController(void *self, bool arg1, bool arg2) {
 	uint32_t savedCgctl = 0;
 	uint32_t chickOrig = 0;
 
-	if (gActive && gGpu) {
-		barMap = gGpu->mapDeviceMemoryWithRegister(0x10U, kIOMapInhibitCache);
-		if (barMap && barMap->getLength() >= 0x70000U && barMap->getVirtualAddress()) {
-			base = reinterpret_cast<volatile uint8_t *>(barMap->getVirtualAddress());
-			uint32_t pwr2 = *reinterpret_cast<volatile uint32_t *>(base + kRegPwrWellCtl2);
-			// If AppleHDAController raced slightly ahead of AppleIntelPowerWell::init,
-			// wait bounded up to 1500 ms for the framebuffer's PG3 reference to come up.
-			uint32_t waitedMs = 0;
-			while (!pg3Powered(pwr2) && !__atomic_load_n(&gPg3Held, __ATOMIC_ACQUIRE) && waitedMs < 1500U) {
-				IOSleep(10);
-				waitedMs += 10U;
-				pwr2 = *reinterpret_cast<volatile uint32_t *>(base + kRegPwrWellCtl2);
+	if (gActive && (base = gpuMmioBase(gGpu)) != nullptr) {
+		uint32_t pwr2 = *reinterpret_cast<volatile uint32_t *>(base + kRegPwrWellCtl2);
+		// If AppleHDAController raced slightly ahead of AppleIntelPowerWell::init,
+		// wait bounded up to 1500 ms for the framebuffer's PG3 reference to come up.
+		uint32_t waitedMs = 0;
+		while (!pg3Powered(pwr2) && !__atomic_load_n(&gPg3Held, __ATOMIC_ACQUIRE) && waitedMs < 1500U) {
+			IOSleep(10);
+			waitedMs += 10U;
+			pwr2 = *reinterpret_cast<volatile uint32_t *>(base + kRegPwrWellCtl2);
+		}
+		gResetRec[8] = waitedMs;
+		gResetRec[2] = pwr2;
+		// Only wake the display codec when PG3 is verified powered ON;
+		// waking while PG3 is off creates an unresponsive codec husk.
+		if (pg3Powered(pwr2)) {
+			repairFreqAndPinBuf(base, gResetRec[3], gResetRec[4], gResetRec[5]);
+			if (hdef) {
+				savedCgctl = hdef->configRead32(kPciRegCgctl);
+				if (savedCgctl != 0xFFFFFFFFU && (savedCgctl & kCgctlMiscBdcge)) {
+					hdef->configWrite32(kPciRegCgctl, savedCgctl & ~kCgctlMiscBdcge);
+					clearedMiscBdcge = true;
+				}
 			}
-			gResetRec[8] = waitedMs;
-			gResetRec[2] = pwr2;
-			// Only wake the display codec when PG3 is verified powered ON;
-			// waking while PG3 is off creates an unresponsive codec husk.
-			if (pg3Powered(pwr2)) {
-				repairFreqAndPinBuf(base, gResetRec[3], gResetRec[4], gResetRec[5]);
-				if (hdef) {
-					savedCgctl = hdef->configRead32(kPciRegCgctl);
-					if (savedCgctl != 0xFFFFFFFFU && (savedCgctl & kCgctlMiscBdcge)) {
-						hdef->configWrite32(kPciRegCgctl, savedCgctl & ~kCgctlMiscBdcge);
-						clearedMiscBdcge = true;
-					}
-				}
-				auto chickReg = reinterpret_cast<volatile uint32_t *>(base + kRegAudChickenBit);
-				chickOrig = *chickReg;
-				gResetRec[6] = chickOrig;
-				if (chickOrig != 0xFFFFFFFFU) {
-					*chickReg = chickOrig & ~(1U << 15);
-					IODelay(1000);
-					*chickReg = (*chickReg) | (1U << 15);
-					IODelay(1000);
-					woke = true;
-					gResetRec[1]++;
-				}
+			auto chickReg = reinterpret_cast<volatile uint32_t *>(base + kRegAudChickenBit);
+			chickOrig = *chickReg;
+			gResetRec[6] = chickOrig;
+			if (chickOrig != 0xFFFFFFFFU) {
+				*chickReg = chickOrig & ~(1U << 15);
+				IODelay(1000);
+				*chickReg = (*chickReg) | (1U << 15);
+				IODelay(1000);
+				woke = true;
+				gResetRec[1]++;
 			}
 		}
 	}
@@ -245,12 +316,36 @@ static IOReturn wrapResetAudioController(void *self, bool arg1, bool arg2) {
 	if (clearedMiscBdcge && hdef) {
 		hdef->configWrite32(kPciRegCgctl, savedCgctl);
 	}
-	if (barMap) barMap->release();
-	publishBytes("TGLHDMIAudioReset", gResetRec, sizeof(gResetRec));
+	publishIfChanged("TGLHDMIAudioReset", gResetRec, gResetPub, gHasResetPub);
 	return ret;
 }
 
 // ---- 2. Framebuffer external display audio flag ----
+
+static void cacheEdidForFb(IOService *fb, const uint8_t *baseBlock, const uint8_t *extBlock) {
+	if (!extBlock || !gAudioLock) return;
+	uint8_t combined[256] {};
+	if (baseBlock) memcpy(combined, baseBlock, 128U);
+	memcpy(combined + 128U, extBlock, 128U);
+	uint32_t pipe = UINT32_MAX;
+	if (fb) {
+		if (auto pipeData = OSDynamicCast(OSData, fb->getProperty("AAPL,DisplayPipe"))) {
+			if (pipeData->getLength() >= 4U) {
+				uint32_t p = 0;
+				memcpy(&p, pipeData->getBytesNoCopy(), 4U);
+				if (p <= 3U) pipe = p;
+			}
+		}
+	}
+	IOLockLock(gAudioLock);
+	memcpy(gEdidCopy, combined, 256U);
+	gEdidLen = 256U;
+	if (pipe <= 3U) {
+		memcpy(gPipeEdid[pipe], combined, 256U);
+		gPipeEdidLen[pipe] = 256U;
+	}
+	IOLockUnlock(gAudioLock);
+}
 
 static uint64_t wrapSetupDisplayResources(void *fb) {
 	const uint64_t r = FunctionCast(wrapSetupDisplayResources, gOrgSetupRes)(fb);
@@ -258,17 +353,24 @@ static uint64_t wrapSetupDisplayResources(void *fb) {
 	if (!gActive || !fb || obj->getMetaClass()->getClassSize() < 0x4A10U) return r;
 	auto p = static_cast<uint8_t *>(fb);
 	const bool isExternal = p[0x1E2] != 0;
-	if (isExternal && !p[0x424C] && gFbGetDDC) {
+	if (isExternal && gFbGetDDC) {
 		const int32_t entry = *reinterpret_cast<int32_t *>(p + 0x3FD8);
 		void *path = *reinterpret_cast<void **>(p + (entry == -1 ? 0x49F0 : 0x4A08));
 		if (path) {
-			uint8_t ext[128] {};
-			uint64_t length = sizeof(ext);
+			uint8_t baseBlk[128] {};
+			uint8_t extBlk[128] {};
+			uint64_t extLen = sizeof(extBlk);
 			using DDCFn = uint32_t (*)(void *, uint32_t, uint8_t *, uint64_t *, uint32_t, void *);
-			if (reinterpret_cast<DDCFn>(gFbGetDDC)(fb, 2U, ext, &length, 0U, path) == 0U) {
-				const uint32_t flags = parseCeaAudioFlags(ext, static_cast<uint32_t>(length));
+			auto getDDC = reinterpret_cast<DDCFn>(gFbGetDDC);
+			if (getDDC(fb, 2U, extBlk, &extLen, 0U, path) == 0U && extLen >= 128U) {
+				const uint32_t flags = parseCeaAudioFlags(extBlk, static_cast<uint32_t>(extLen));
 				// Accept CEA basic audio (bit 0) for both HDMI and DisplayPort sinks.
 				if (flags & 1U) p[0x424C] = 1;
+				if (p[0x424C]) {
+					uint64_t baseLen = sizeof(baseBlk);
+					const bool haveBase = getDDC(fb, 0U, baseBlk, &baseLen, 0U, path) == 0U && baseLen >= 128U;
+					cacheEdidForFb(static_cast<IOService *>(fb), haveBase ? baseBlk : nullptr, extBlk);
+				}
 			}
 		}
 	}
@@ -354,7 +456,7 @@ static bool wrapCanDiscover(void *fg) {
 	gDiscoverRec[1]++;
 	gDiscoverRec[2] = vendor;
 	gDiscoverRec[3] = r;
-	publishBytes("TGLHDMIAudioDiscover", gDiscoverRec, sizeof(gDiscoverRec));
+	publishIfChanged("TGLHDMIAudioDiscover", gDiscoverRec, gDiscoverPub, gHasDiscoverPub);
 	return r;
 }
 
@@ -463,7 +565,7 @@ static uint32_t wrapConstructDiscover(void *fg, OSArray **out) {
 	gDiscoverRec[4]++;
 	gDiscoverRec[5] = r;
 	gDiscoverRec[6] = (out && *out) ? (*out)->getCount() : UINT64_MAX;
-	publishBytes("TGLHDMIAudioDiscover", gDiscoverRec, sizeof(gDiscoverRec));
+	publishIfChanged("TGLHDMIAudioDiscover", gDiscoverRec, gDiscoverPub, gHasDiscoverPub);
 	return r;
 }
 
@@ -507,9 +609,52 @@ static void installDiscoveryHooks(KernelPatcher &patcher, size_t index, mach_vm_
 	publishBytes("TGLHDMIAudioDiscover", gDiscoverRec, sizeof(gDiscoverRec));
 }
 
-// ---- 4. Enable all pins on Intel codec (vendor verb 0x781 bit 0 on NID 0x02) ----
+// ---- 4. Enable all pins on Intel codec & strip foreign ALC layout configs ----
+
+static void stripForeignEntryFrom(IOService *target, uint32_t intelVendor) {
+	if (!target) return;
+	bool stripped = false;
+	if (auto arr = OSDynamicCast(OSArray, target->getProperty("HDAConfigDefault"))) {
+		auto kept = OSArray::withCapacity(arr->getCount());
+		if (kept) {
+			for (unsigned i = 0; i < arr->getCount(); ++i) {
+				auto dict = OSDynamicCast(OSDictionary, arr->getObject(i));
+				if (!dict) continue;
+				const auto cid = OSDynamicCast(OSNumber, dict->getObject("CodecID"));
+				const uint32_t entryId = cid ? cid->unsigned32BitValue() : 0U;
+				if (shouldStripCodecConfigId(entryId, intelVendor)) {
+					stripped = true;
+					continue;
+				}
+				kept->setObject(dict);
+			}
+			if (stripped) {
+				if (kept->getCount() > 0)
+					target->setProperty("HDAConfigDefault", kept);
+				else
+					target->removeProperty("HDAConfigDefault");
+			}
+			kept->release();
+		}
+	} else if (auto dict = OSDynamicCast(OSDictionary, target->getProperty("HDAConfigDefault"))) {
+		const auto cid = OSDynamicCast(OSNumber, dict->getObject("CodecID"));
+		const uint32_t entryId = cid ? cid->unsigned32BitValue() : 0U;
+		if (shouldStripCodecConfigId(entryId, intelVendor)) {
+			target->removeProperty("HDAConfigDefault");
+			stripped = true;
+		}
+	}
+	if ((stripped || !target->getProperty("HDAConfigDefault")) &&
+	    target->getProperty("alc-pinconfig-status")) {
+		target->removeProperty("alc-pinconfig-status");
+		stripped = true;
+	}
+	if (stripped) gAllPinsRec[6]++;
+}
 
 static bool wrapCGStart(void *self, IOService *provider) {
+	IOService *intelDevice = nullptr;
+	uint32_t intelVendor = 0;
 	if (gActive && gExecCmdFn) {
 		IOService *device = provider;
 		for (int depth = 0; device && depth < 5; ++depth, device = device->getProvider()) {
@@ -520,6 +665,14 @@ static bool wrapCGStart(void *self, IOService *provider) {
 			const uint32_t cad = readPropU32(device, "IOHDACodecAddress", 0xFFU);
 			IOService *controller = device->getProvider();
 			if (controller && cad <= 0xEU && isIntelCodecVendor(vendor)) {
+				intelDevice = device;
+				intelVendor = vendor;
+				// Prevent analog-codec AppleALC HDAConfigDefault/alc-pinconfig-status
+				// (e.g. ALC236 LayoutID) from poisoning the Intel Display Audio codec.
+				stripForeignEntryFrom(static_cast<IOService *>(self), vendor);
+				stripForeignEntryFrom(provider, vendor);
+				stripForeignEntryFrom(device, vendor);
+
 				gAllPinsRec[0]++;
 				using ExecFn = IOReturn (*)(IOService *, IOService *, uint32_t, uint32_t *);
 				auto exec = reinterpret_cast<ExecFn>(gExecCmdFn);
@@ -544,11 +697,16 @@ static bool wrapCGStart(void *self, IOService *provider) {
 					gAllPinsRec[4] = after;
 					gAllPinsRec[5] = sub;
 				}
-				publishBytes("TGLHDMIAudioAllPins", gAllPinsRec, sizeof(gAllPinsRec));
 			}
 		}
 	}
-	return FunctionCast(wrapCGStart, gOrgCGStart)(self, provider);
+	const bool ok = FunctionCast(wrapCGStart, gOrgCGStart)(self, provider);
+	if (intelDevice) {
+		stripForeignEntryFrom(static_cast<IOService *>(self), intelVendor);
+		stripForeignEntryFrom(provider, intelVendor);
+		publishIfChanged("TGLHDMIAudioAllPins", gAllPinsRec, gAllPinsPub, gHasAllPinsPub);
+	}
+	return ok;
 }
 
 static bool allPinsReady() {
@@ -567,30 +725,21 @@ static void reassertAllPins() {
 static void updatePinAndModeFromDdi(IOService *fb) {
 	if (!fb || !allPinsReady()) return;
 	auto info = OSDynamicCast(OSData, fb->getProperty("audio-codec-info"));
-	auto pipeData = OSDynamicCast(OSData, fb->getProperty("AAPL,DisplayPipe"));
-	if (!info || info->getLength() < 4U || !pipeData || pipeData->getLength() < 4U) return;
+	if (!info || info->getLength() < 4U) return;
 	uint8_t aci[4] {};
-	uint32_t pipe = 0;
 	memcpy(aci, info->getBytesNoCopy(), 4U);
-	memcpy(&pipe, pipeData->getBytesNoCopy(), 4U);
-	if (!aci[0] || pipe > 3U) return;
+	if (!aci[0]) return;
 
-	auto pci = gpuOf(fb);
-	if (!pci) return;
-	uint32_t ddi = 0;
-	if (auto map = pci->mapDeviceMemoryWithRegister(0x10U, kIOMapInhibitCache)) {
-		if (map->getLength() >= 0x70000U && map->getVirtualAddress()) {
-			auto b = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
-			ddi = *reinterpret_cast<volatile uint32_t *>(b + kRegTransDdiBase + kRegTransDdiStride * pipe);
-		}
-		map->release();
-	}
+	uint32_t pipe = 0, ddi = 0;
+	if (!readPipeAndDdi(fb, pipe, ddi)) return;
 	gPinRec[0]++;
 	gPinRec[2] = pipe;
 	gPinRec[3] = ddi;
 	const uint8_t pin = pinForTransDdi(ddi);
 	if (pin) {
-		gLastHdmiMode = isHdmiTransMode(ddi);
+		const bool hdmi = isHdmiTransMode(ddi);
+		__atomic_store_n(&gLastHdmiMode, hdmi, __ATOMIC_RELEASE);
+		__atomic_store_n(&gPinHdmiMode[pin & 0xFU], hdmi ? 1U : 2U, __ATOMIC_RELEASE);
 		gPinRec[4] = ((ddi >> 27) & 0xFU) - 1U;
 		gPinRec[5] = pin;
 		gPinRec[6] = aci[2];
@@ -600,68 +749,118 @@ static void updatePinAndModeFromDdi(IOService *fb) {
 			gPinRec[1]++;
 		}
 	}
-	publishBytes("TGLHDMIAudioPin", gPinRec, sizeof(gPinRec));
+	publishIfChanged("TGLHDMIAudioPin", gPinRec, gPinPub, gHasPinPub);
+}
+
+static void clearPipeEldState(IOService *fb) {
+	uint32_t pipe = 0, ddi = 0;
+	if (!readPipeAndDdi(fb, pipe, ddi)) return;
+	if (auto b = gpuMmioBase(gpuOf(fb))) {
+		const uint32_t eldVld = 1U << (4U * pipe);
+		auto &vld = *reinterpret_cast<volatile uint32_t *>(b + kRegAudPinEldCpVld);
+		if (vld & eldVld) vld &= ~eldVld;
+		gEldRec[3] = vld;
+	}
+	if (gAudioLock) {
+		IOLockLock(gAudioLock);
+		gPipeEdidLen[pipe] = 0;
+		gPipeEldHash[pipe] = 0;
+		IOLockUnlock(gAudioLock);
+	}
+	publishIfChanged("TGLHDMIAudioEld", gEldRec, gEldPub, gHasEldPub);
 }
 
 static void programEldIfNeeded(IOService *fb) {
-	if (!fb || gEdidLen < 256U) return;
+	uint32_t pipe = 0, ddi = 0;
+	if (!readPipeAndDdi(fb, pipe, ddi)) return;
+	if (!pinForTransDdi(ddi)) return;
+	const bool hdmi = isHdmiTransMode(ddi);
+
+	uint8_t edidBuf[256] {};
+	uint32_t edidLen = 0;
+	if (gAudioLock) {
+		IOLockLock(gAudioLock);
+		if (gPipeEdidLen[pipe] >= 256U) {
+			memcpy(edidBuf, gPipeEdid[pipe], 256U);
+			edidLen = gPipeEdidLen[pipe];
+		} else if (gEdidLen >= 256U) {
+			memcpy(edidBuf, gEdidCopy, 256U);
+			edidLen = gEdidLen;
+		}
+		IOLockUnlock(gAudioLock);
+	}
+	if (edidLen < 256U) return;
+
 	uint8_t eld[84] {};
 	uint32_t sads = 0;
-	const uint32_t len = buildEld(gEdidCopy, gEdidLen, gLastHdmiMode, eld, sizeof(eld), sads);
+	const uint32_t len = buildEld(edidBuf, edidLen, hdmi, eld, sizeof(eld), sads);
 	gEldRec[2] = len;
 	gEldRec[5] = sads;
-	gEldRec[6] = gLastHdmiMode ? 0U : 1U;
-	gEldRec[7] = gEdidLen;
+	gEldRec[6] = hdmi ? 0U : 1U;
+	gEldRec[7] = edidLen;
 	if (!len) {
-		publishBytes("TGLHDMIAudioEld", gEldRec, sizeof(gEldRec));
+		publishIfChanged("TGLHDMIAudioEld", gEldRec, gEldPub, gHasEldPub);
 		return;
 	}
-	auto pci = gpuOf(fb);
-	if (!pci) return;
-	if (auto map = pci->mapDeviceMemoryWithRegister(0x10U, kIOMapInhibitCache)) {
-		if (map->getLength() >= 0x70000U && map->getVirtualAddress()) {
-			auto b = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
-			auto reg = [&](uint32_t o) -> volatile uint32_t & {
-				return *reinterpret_cast<volatile uint32_t *>(b + o);
-			};
-			const uint32_t vld = reg(kRegAudPinEldCpVld);
-			gEldRec[3] = vld;
-			for (uint32_t t = 0; t < 4U; ++t) {
-				const uint32_t outEn = 1U << (4U * t + 2U);
-				const uint32_t eldVld = 1U << (4U * t);
-				if (!(vld & outEn) || (vld & eldVld)) continue;
-				// Reset ELD write pointer in AUD_DIP_ELD_CTRL_ST.
-				reg(kRegAudDipEldBase + kRegAudPipeStride * t) &= ~(0x1FU << 5);
-				for (uint32_t i = 0; i < len / 4U; ++i) {
-					uint32_t d = 0;
-					memcpy(&d, eld + i * 4U, 4U);
-					reg(kRegAudEdidBase + kRegAudPipeStride * t) = d;
-				}
-				reg(kRegAudPinEldCpVld) |= eldVld;
-				gEldRec[0]++;
-				gEldRec[1] = t;
-			}
-			gEldRec[4] = reg(kRegAudPinEldCpVld);
+
+	auto b = gpuMmioBase(gpuOf(fb));
+	if (!b) return;
+	auto reg = [&](uint32_t o) -> volatile uint32_t & {
+		return *reinterpret_cast<volatile uint32_t *>(b + o);
+	};
+	const uint32_t eldHash = fnv1a32(eld, len);
+	const uint32_t eldVld = 1U << (4U * pipe);
+	const uint32_t vld = reg(kRegAudPinEldCpVld);
+	gEldRec[3] = vld;
+
+	const bool alreadyValid = (vld & eldVld) != 0 && gPipeEldHash[pipe] == eldHash;
+	if (!alreadyValid) {
+		if (vld & eldVld) reg(kRegAudPinEldCpVld) &= ~eldVld;
+		// Reset ELD write pointer in AUD_DIP_ELD_CTRL_ST for this transcoder pipe.
+		reg(kRegAudDipEldBase + kRegAudPipeStride * pipe) &= ~(0x1FU << 5);
+		for (uint32_t i = 0; i < len / 4U; ++i) {
+			uint32_t d = 0;
+			memcpy(&d, eld + i * 4U, 4U);
+			reg(kRegAudEdidBase + kRegAudPipeStride * pipe) = d;
 		}
-		map->release();
+		reg(kRegAudPinEldCpVld) |= eldVld;
+		gPipeEldHash[pipe] = eldHash;
+		gEldRec[0]++;
+		gEldRec[1] = pipe;
 	}
-	publishBytes("TGLHDMIAudioEld", gEldRec, sizeof(gEldRec));
+	gEldRec[4] = reg(kRegAudPinEldCpVld);
+	publishIfChanged("TGLHDMIAudioEld", gEldRec, gEldPub, gHasEldPub);
 }
 
 static bool wrapEdidIsValidForAudio(void *self, OSData *edid, int arg) {
 	const bool r = FunctionCast(wrapEdidIsValidForAudio, gOrgEdidValid)(self, edid, arg);
-	if (gActive && r && edid && edid->getLength() >= 256U) {
-		memcpy(gEdidCopy, edid->getBytesNoCopy(), 256U);
-		gEdidLen = 256U;
+	if (gActive && edid && gAudioLock) {
+		const unsigned len = edid->getLength();
+		auto bytes = static_cast<const uint8_t *>(edid->getBytesNoCopy());
+		if (bytes && len >= 256U) {
+			IOLockLock(gAudioLock);
+			memcpy(gEdidCopy, bytes, 256U);
+			gEdidLen = 256U;
+			IOLockUnlock(gAudioLock);
+		} else if (bytes && len >= 128U && bytes[0] == 0x02U) {
+			IOLockLock(gAudioLock);
+			memcpy(gEdidCopy + 128U, bytes, 128U);
+			gEdidLen = 256U;
+			IOLockUnlock(gAudioLock);
+		}
 	}
 	return r;
 }
 
 static IOReturn wrapFramebufferEventHandler(void *self, void *ref, IOService *fb, int event, void *info) {
 	if (gActive) {
-		if (event == 2) reassertAllPins();
-		updatePinAndModeFromDdi(fb);
-		if (event == 2) programEldIfNeeded(fb);
+		if (event == 1) {
+			clearPipeEldState(fb);
+		} else {
+			if (event == 2) reassertAllPins();
+			updatePinAndModeFromDdi(fb);
+			if (event == 2) programEldIfNeeded(fb);
+		}
 	}
 	const IOReturn ret = FunctionCast(wrapFramebufferEventHandler, gOrgFbEvent)(self, ref, fb, event, info);
 	if (gActive && event == 2) programEldIfNeeded(fb);
@@ -739,7 +938,9 @@ static void bindStreamingPin() {
 
 	uint8_t infoFrame[14] {};
 	uint32_t infoLen = 0;
-	buildAudioInfoFrame(gLastHdmiMode, chans, infoFrame, infoLen);
+	const uint8_t pinMode = __atomic_load_n(&gPinHdmiMode[pin & 0xFU], __ATOMIC_ACQUIRE);
+	const bool hdmiMode = pinMode ? (pinMode == 1U) : __atomic_load_n(&gLastHdmiMode, __ATOMIC_ACQUIRE);
+	buildAudioInfoFrame(hdmiMode, chans, infoFrame, infoLen);
 	codecSet(pin, 0x730U, 0x00U);
 	codecSet(pin, 0x732U, 0x00U);
 	codecSet(pin, 0x730U, 0x00U);
@@ -749,7 +950,7 @@ static void bindStreamingPin() {
 	codecGet(pin, 0xF32U, 0U, gRouteRec[11]);
 	gRouteRec[12] = chans;
 	gRouteRec[7] = 1;
-	publishBytes("TGLHDMIAudioRoute", gRouteRec, sizeof(gRouteRec));
+	publishIfChanged("TGLHDMIAudioRoute", gRouteRec, gRoutePub, gHasRoutePub);
 }
 
 static uint32_t wrapPerformAudioEngineStart(void *self) {
@@ -799,6 +1000,7 @@ static void processHdaKext(void *, KernelPatcher &patcher, size_t index, mach_vm
 
 void TGLHDMIAudio::init() {
 	if (checkKernelArgument("-wex-no-hdmi-audio")) return;
+	if (!gAudioLock) gAudioLock = IOLockAlloc();
 	lilu.onKextLoadForce(kHdaKexts, arrsize(kHdaKexts), processHdaKext, nullptr);
 }
 
