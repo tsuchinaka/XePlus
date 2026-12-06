@@ -1,5 +1,7 @@
 # XeMenuBar (personal tool)
 
+> **Standalone repository:** `XeMenuBar` now lives in its own repository at **[tsuchinaka/XeMenuBar](https://github.com/tsuchinaka/XeMenuBar)**. Updates are synced here alongside `XePlus`.
+
 Menu-bar monitor and live power-profile switcher for XePlus on Tiger Lake G4.
 Shows CPU %, RAM, package/core temperatures, RAPL watts, requested vs actual GT
 clock, live 4-stop `debug.xepm.profile` slider (`Quiet`, `Balanced`, `GPU Focus`,
