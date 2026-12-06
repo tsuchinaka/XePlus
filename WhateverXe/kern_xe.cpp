@@ -780,7 +780,7 @@ static bool tglHostPowerRegsSerialize(void *,void *,OSSerialize *serializer) {
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
 static uint32_t tglHostRPSEncode(uint32_t requested,uint32_t boost,uint32_t caps) {
- return XEPM::applyGpuMinMhzFloor(requested,boost,caps,xePmGpuMinMhz());
+ return XEPM::applyGpuFreqBounds(requested,boost,caps,xePmGpuMinMhz(),xePmGpuMaxMhz());
 }
 
 // IOAccelFenceMachine missed flush-notify re-check (WhateverXe #130).
@@ -868,26 +868,27 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
   if(access && *reinterpret_cast<uint32_t *>(access+0x60)>=0x146000) {
    auto base=*reinterpret_cast<volatile uint8_t **>(access+0x50);
    if(base) {
-    const uint32_t caps=*reinterpret_cast<volatile uint32_t *>(base+0x145998);
+    uint32_t caps=__atomic_load_n(&tglHostRPSCap,__ATOMIC_RELAXED);
+    if(__builtin_expect(!caps,0)) {
+     caps=*reinterpret_cast<volatile uint32_t *>(base+0x145998);
+     if(caps && caps!=UINT32_MAX)
+      __atomic_store_n(&tglHostRPSCap,caps,__ATOMIC_RELAXED);
+    }
     const uint32_t encoded=tglHostRPSEncode(*reinterpret_cast<uint32_t *>(c+0xec8),
       *reinterpret_cast<uint32_t *>(c+0xecc),caps);
     if(encoded) {
      *frequency=encoded;
-     __atomic_store_n(&tglHostRPSCap,caps,__ATOMIC_RELAXED);
      __atomic_store_n(&tglHostRPSLast,encoded,__ATOMIC_RELAXED);
      xePmRecordGtFreqMhz(((encoded>>23)/3U)*50U);
      const uint32_t rpstat1=*reinterpret_cast<volatile uint32_t *>(base+0x1381b4);
      xePmRecordGtActualMhz(XEPM::decodeGtActualMhz(rpstat1));
-     // Upstream #292: host RPS never programs GEN9_PG_ENABLE. Read the
-     // mirrors into atomics. Do not write MMIO, and do not setProperty here:
-     // this callback runs on the power timer, and allocating an OSNumber for
-     // ioreg is the logd OSUnserializeXML path (2026-12-05). TGLHostPowerRegs
-     // serializes these values when something actually reads them.
-     const uint32_t perfReasons=*reinterpret_cast<volatile uint32_t *>(base+0x1381A8);
-     const uint32_t pgEnable=*reinterpret_cast<volatile uint32_t *>(base+0xA210);
-     __atomic_store_n(&tglHostPerfReasons,perfReasons,__ATOMIC_RELAXED);
-     __atomic_store_n(&tglHostPgEnableObserved,pgEnable,__ATOMIC_RELAXED);
-     __atomic_fetch_add(&tglHostRPSAnswered,1ULL,__ATOMIC_RELAXED);
+     const uint64_t answered=__atomic_fetch_add(&tglHostRPSAnswered,1ULL,__ATOMIC_RELAXED);
+     if(__builtin_expect((answered&63ULL)==0ULL,0)) {
+      const uint32_t perfReasons=*reinterpret_cast<volatile uint32_t *>(base+0x1381A8);
+      const uint32_t pgEnable=*reinterpret_cast<volatile uint32_t *>(base+0xA210);
+      __atomic_store_n(&tglHostPerfReasons,perfReasons,__ATOMIC_RELAXED);
+      __atomic_store_n(&tglHostPgEnableObserved,pgEnable,__ATOMIC_RELAXED);
+     }
      return 0;
     }
    }
