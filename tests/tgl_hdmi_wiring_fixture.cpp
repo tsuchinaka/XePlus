@@ -12,6 +12,7 @@
 #include "kern_alderlake_s.hpp"
 #include "kern_tgl_combo_dp.hpp"
 #include "kern_xelp_donor.hpp"
+#include "kern_tgl_gmbus.hpp"
 #include "kern_display13_fb_topology.hpp"
 struct OSObject {virtual ~OSObject()=default;};
 struct OSData:OSObject {std::vector<uint8_t> data;void *getBytesNoCopy(){return data.data();}uint32_t getLength(){return data.size();}};
@@ -204,10 +205,20 @@ int main(){
   assert(!XE::wrapFramebufferComputeLanes(port,nullptr,32,1,&lanes));
   auto saved=cfg[1];cfg[1]=pin==1?2:1;assert(!XE::wrapFramebufferComputeLanes(port,nullptr,32,0,&lanes));cfg[1]=saved;
   for(unsigned bus=0;bus<=14;++bus)for(unsigned fault=0;fault<5;++fault){
-   uint32_t request[16] {};request[1]=1;request[3]=0xA0;request[14]=128;
+   alignas(8) uint32_t request[24] {};uint8_t replyBuf[128] {}, *replyPtr=replyBuf;
+   request[1]=1;request[3]=0xA0;request[14]=128;
+   memcpy(reinterpret_cast<uint8_t *>(request)+0x4C,&replyPtr,sizeof(replyPtr));
    uint32_t speed=fault==1?1:0;if(fault==2)request[1]=0;if(fault==3)request[3]=0xA2;if(fault==4)request[14]=64;
    assert(XE::wrapTGLGMBus(controller,bus,speed,request)==0x91);
    assert(edidSelected==(bus==pin&&fault==0));++busCases;
+  }
+  {
+   alignas(8) uint32_t request[24] {};uint8_t replyBuf[128] {}, *replyPtr=replyBuf;
+   request[1]=1;request[3]=0xA0;request[14]=128;
+   memcpy(reinterpret_cast<uint8_t *>(request)+0x4C,&replyPtr,sizeof(replyPtr));
+   object.tglHDMIFallbackEdid=true;
+   assert(XE::wrapTGLGMBus(controller,pin,0,request)==0 && replyBuf[0]==0x00 && replyBuf[1]==0xFF && request[14]==128);
+   object.tglHDMIFallbackEdid=false;
   }
   auto changed=property(2,0,pin==1?2:1,0);provider.property=&changed;
   assert(XE::tglLoadHDMIWiring(&provider)&&provider.reads==1&&object.tglHDMIWiring.ddc[1]==pin);

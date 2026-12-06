@@ -626,6 +626,7 @@ private:
  bool adlsBootConsumersFailed {false};
  bool tglHDMIEligible(const uint32_t *config) const {return tglHDMIWiringApplied && (adlsDisplaySelected?adlsWiring.matches(config,false):tglHDMIWiring.matches(config));}
  bool tglHDMIDDCEligible(uint32_t pin) const {return tglHDMIWiringApplied && (adlsDisplaySelected?adlsWiring.usesDDC(pin):tglHDMIWiring.usesDDC(pin));}
+ bool tglHDMIFallbackEdid {false}, tglGMBusDiag {false};
 
 	bool tglGMBusReady {false};
 	mach_vm_address_t orgTGLGMBus {};

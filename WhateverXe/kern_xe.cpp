@@ -14240,6 +14240,37 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				tglGMBusFunction = fn;
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLGMBusResetPatch", resetReady);
 				patcher.clearError();
+				// NAK already failed HW_RDY. These two compare/JBE back-edges then
+				// spin 75-331 ms. Match the 10-byte branch only. The following
+				// RIP displacement is not part of the site. The other two edges in
+				// this function stay, because a live transfer uses them.
+				uint32_t spinState = 0;
+				bool spinReady = false;
+				if (fn == address + 0x53A7C && size > 0x53A7C + Display13GMBus::NakSpin::StopSite + sizeof(Display13GMBus::NakSpin::edgeFind)) {
+					auto dataSite = reinterpret_cast<uint8_t *>(fn + Display13GMBus::NakSpin::DataSite);
+					auto stopSite = reinterpret_cast<uint8_t *>(fn + Display13GMBus::NakSpin::StopSite);
+					const bool dataKnown = Display13GMBus::NakSpin::at(dataSite);
+					const bool stopKnown = Display13GMBus::NakSpin::at(stopSite);
+					spinState = (dataKnown ? 1U : 0U) | (stopKnown ? 2U : 0U);
+					if (dataKnown && stopKnown) {
+						KernelPatcher::LookupPatch dataEdge {
+							currentFramebuffer, Display13GMBus::NakSpin::edgeFind,
+							Display13GMBus::NakSpin::edgeReplace, sizeof(Display13GMBus::NakSpin::edgeFind), 1};
+						KernelPatcher::LookupPatch stopEdge = dataEdge;
+						// Lilu searches while address < start+maxSize-pattern. A range
+						// equal to the pattern never runs. One extra byte is required.
+						patcher.applyLookupPatch(&dataEdge, dataSite, sizeof(Display13GMBus::NakSpin::edgeFind) + 1);
+						patcher.applyLookupPatch(&stopEdge, stopSite, sizeof(Display13GMBus::NakSpin::edgeFind) + 1);
+						spinReady = !memcmp(dataSite, Display13GMBus::NakSpin::edgeReplace, sizeof(Display13GMBus::NakSpin::edgeFind)) &&
+							!memcmp(stopSite, Display13GMBus::NakSpin::edgeReplace, sizeof(Display13GMBus::NakSpin::edgeFind));
+						spinState |= spinReady ? 4U : 0U;
+					}
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLGMBusNakSpinPatch", spinReady);
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLGMBusNakSpinState", spinState, 32);
+				tglGMBusDiag = checkKernelArgument("-wex-diag");
+				tglHDMIFallbackEdid = checkKernelArgument("-wex-hdmi-edid-fallback");
+				patcher.clearError();
 				KernelPatcher::RouteRequest readObserve(
 					"__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em", wrapTGLRegisterRead, orgTGLRegisterRead);
 				const bool readRouted = patcher.routeMultiple(index, &readObserve, 1, address, size);
@@ -19249,11 +19280,12 @@ uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {
 	const auto start = callbackXE->tglGMBusFunction;
 	if ((reg == 0xC5108 || reg == 0xC510C) && caller >= start && caller - start < 0x9C8) {
 		const auto thread = reinterpret_cast<uintptr_t>(current_thread());
-		for (auto &slot : tglGMBusObservations) if (__sync_fetch_and_add(&slot.thread, 0) == thread) {
+		for (auto &slot : tglGMBusObservations) if (__atomic_load_n(&slot.thread, __ATOMIC_ACQUIRE) == thread) {
 			uint32_t delay = 0;
 			// At donor54264, !HW_RDY enters a time-only loop that never
 			// rereads status. Supply a bounded real poll at that boundary.
-			// Only ordinary128-byte EDID reads on an applied HDMI DDC pin.
+			// The poll does not leave that loop: NakSpin cuts the back-edge.
+			// Only ordinary 128-byte EDID reads on an applied HDMI DDC pin.
 			if (slot.edid && reg == 0xC5108 && caller - start == 0x7E8) {
                 struct IO {
                     void *access;uint32_t (*read)(void *,unsigned long);
@@ -19262,10 +19294,10 @@ uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {
                 } io {access,reinterpret_cast<uint32_t (*)(void *,unsigned long)>(callbackXE->orgTGLRegisterRead)};
                 const auto poll=XELPDonor::waitEDIDReady(io,value);value=poll.value;delay=poll.elapsedUs;
 			}
-			if (slot.edid && slot.samples < arrsize(slot.history))
+			if (callbackXE->tglGMBusDiag && slot.edid && slot.samples < arrsize(slot.history))
 				slot.history[slot.samples++] = (uint64_t(reg == 0xC510C) << 63) |
 					(uint64_t(caller - start) << 48) | (uint64_t(delay) << 32) | value;
-			if (reg == 0xC5108) {
+			if (callbackXE->tglGMBusDiag && reg == 0xC5108) {
 				if (!slot.reads++) slot.first = value;
 				slot.last = value; slot.combined |= value;
 				if (!slot.firstError && (value & 0x400)) slot.firstError = value;
@@ -19281,58 +19313,87 @@ uint32_t XE::wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *
   if(request)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(request)+0x1C)=0xE00002C2;
   return 0xE00002C2;
  }
-	uint64_t r[24] {}, uptime;
-	static uint32_t count {};
-	r[0] = __sync_add_and_fetch(&count, 1);
-	clock_get_uptime(&uptime); absolutetime_to_nanoseconds(uptime, r + 1);
-	r[3] = bus; r[4] = speed;
+	const bool diag = callbackXE->tglGMBusDiag;
 	auto req = static_cast<uint8_t *>(request);
-	if (req) {
-		memcpy(r + 5, req, 16); // transaction types and device addresses, no payload
-		r[7] = *reinterpret_cast<uint32_t *>(req + 0x28);
-		r[8] = *reinterpret_cast<uint32_t *>(req + 0x38);
-	}
-	auto ctl = static_cast<uint8_t *>(controller);
-	auto access = ctl ? *reinterpret_cast<uint8_t **>(ctl + 0xC40) : nullptr;
-	auto base = access ? *reinterpret_cast<volatile uint8_t **>(access + 0x50) : nullptr;
-	const bool readable = base && *reinterpret_cast<uint32_t *>(access + 0x60) >= 0xC5114;
-	// Never add a GMBUS2 read: INUSE can have acquisition semantics.
+	uint64_t r[24] {}, uptime {};
 	static const uint32_t regs[] {0xC5100,0xC5104,0,0xC5110};
-	if (readable) for (uint32_t i=0; i<arrsize(regs); ++i) if (regs[i]) r[10+i] = *reinterpret_cast<volatile uint32_t *>(base + regs[i]);
-	char key[48]; snprintf(key, sizeof(key), "TGLGMBusEntry%u", static_cast<uint32_t>(r[0]) % 32);
-	IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
+	uint8_t *ctl = nullptr, *access = nullptr;
+	volatile uint8_t *base = nullptr;
+	bool readable = false;
+	char key[48] {};
+	if (diag) {
+		static uint32_t count {};
+		r[0] = __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED);
+		clock_get_uptime(&uptime); absolutetime_to_nanoseconds(uptime, r + 1);
+		r[3] = bus; r[4] = speed;
+		if (req) {
+			memcpy(r + 5, req, 16); // transaction types and device addresses, no payload
+			r[7] = *reinterpret_cast<uint32_t *>(req + 0x28);
+			r[8] = *reinterpret_cast<uint32_t *>(req + 0x38);
+		}
+		ctl = static_cast<uint8_t *>(controller);
+		access = ctl ? *reinterpret_cast<uint8_t **>(ctl + 0xC40) : nullptr;
+		base = access ? *reinterpret_cast<volatile uint8_t **>(access + 0x50) : nullptr;
+		readable = base && *reinterpret_cast<uint32_t *>(access + 0x60) >= 0xC5114;
+		// Never add a GMBUS2 read: INUSE can have acquisition semantics.
+		if (readable) for (uint32_t i=0; i<arrsize(regs); ++i) if (regs[i]) r[10+i] = *reinterpret_cast<volatile uint32_t *>(base + regs[i]);
+		snprintf(key, sizeof(key), "TGLGMBusEntry%u", static_cast<uint32_t>(r[0]) % 32);
+		IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
+	}
 	TGLGMBusObservation *observation = nullptr;
 	const auto thread = reinterpret_cast<uintptr_t>(current_thread());
-	for (auto &slot : tglGMBusObservations) if (__sync_bool_compare_and_swap(&slot.thread, 0, thread)) {
-		slot.reads = slot.first = slot.last = slot.combined = slot.firstError = 0;
-		slot.samples = 0;
-		slot.edid = callbackXE->tglHDMIDDCEligible(bus) && speed == 0 && req &&
-			*reinterpret_cast<uint32_t *>(req) == 0 &&
-			*reinterpret_cast<uint32_t *>(req + 4) == 1 &&
-			*reinterpret_cast<uint32_t *>(req + 0x0C) == 0xA0 &&
-			*reinterpret_cast<uint32_t *>(req + 0x38) == 128;
-		observation = &slot;
-		break;
-	}
-	const auto result = FunctionCast(wrapTGLGMBus, callbackXE->orgTGLGMBus)(controller, bus, speed, request);
-	if (observation) {
-		r[19] = observation->reads; r[20] = observation->first; r[21] = observation->last;
-		r[22] = observation->combined; r[23] = observation->firstError;
-		if (observation->edid && observation->samples) {
-			snprintf(key, sizeof(key), "TGLGMBusEDIDHistory%u", static_cast<uint32_t>(r[0]) % 16);
-			IORegistryEntry::getRegistryRoot()->setProperty(key, observation->history, observation->samples * sizeof(uint64_t));
+	const bool isEdidRead = callbackXE->tglHDMIDDCEligible(bus) && speed == 0 && req &&
+		*reinterpret_cast<uint32_t *>(req) == 0 &&
+		*reinterpret_cast<uint32_t *>(req + 4) == 1 &&
+		*reinterpret_cast<uint32_t *>(req + 0x0C) == 0xA0 &&
+		*reinterpret_cast<uint32_t *>(req + 0x38) >= 128;
+	if (isEdidRead || diag) {
+		for (auto &slot : tglGMBusObservations) if (__sync_bool_compare_and_swap(&slot.thread, 0, thread)) {
+			slot.reads = slot.first = slot.last = slot.combined = slot.firstError = 0;
+			slot.samples = 0;
+			slot.edid = isEdidRead && *reinterpret_cast<uint32_t *>(req + 0x38) == 128;
+			observation = &slot;
+			break;
 		}
-		__sync_lock_test_and_set(&observation->thread, 0);
 	}
-	clock_get_uptime(&uptime); absolutetime_to_nanoseconds(uptime, r + 2);
-	r[9] = result;
-	if (readable) for (uint32_t i=0; i<arrsize(regs); ++i) if (regs[i]) r[14+i] = *reinterpret_cast<volatile uint32_t *>(base + regs[i]);
-	if (req) r[18] = *reinterpret_cast<uint32_t *>(req + 0x1C);
-	snprintf(key, sizeof(key), "TGLGMBusLast%u", static_cast<uint32_t>(r[0]) % 32);
-	IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
-	if (r[0] <= 16) {
-		snprintf(key, sizeof(key), "TGLGMBusFirst%u", static_cast<uint32_t>(r[0]));
+	uint32_t result = FunctionCast(wrapTGLGMBus, callbackXE->orgTGLGMBus)(controller, bus, speed, request);
+	// Opt-in fallback EDID for broken HDMI DDC level shifters (-wex-hdmi-edid-fallback).
+	if (result && callbackXE->tglHDMIFallbackEdid && isEdidRead) {
+		const uint8_t *block = nullptr;
+		uint8_t *reply = nullptr;
+		memcpy(&reply, req + 0x4C, sizeof(reply));
+		if (reply && Display13GMBus::HDMI1080p::block(req[0x11], block)) {
+			memcpy(reply, block, 128);
+			*reinterpret_cast<uint32_t *>(req + 0x38) = 128;
+			*reinterpret_cast<uint32_t *>(req + 0x1C) = 0;
+			result = 0;
+			static uint32_t fills {};
+			const uint32_t n = __atomic_add_fetch(&fills, 1, __ATOMIC_RELAXED);
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLHDMIFallbackEDID", n, 32);
+		}
+	}
+	if (observation) {
+		if (diag) {
+			r[19] = observation->reads; r[20] = observation->first; r[21] = observation->last;
+			r[22] = observation->combined; r[23] = observation->firstError;
+			if (observation->edid && observation->samples) {
+				snprintf(key, sizeof(key), "TGLGMBusEDIDHistory%u", static_cast<uint32_t>(r[0]) % 16);
+				IORegistryEntry::getRegistryRoot()->setProperty(key, observation->history, observation->samples * sizeof(uint64_t));
+			}
+		}
+		__atomic_store_n(&observation->thread, 0, __ATOMIC_RELEASE);
+	}
+	if (diag) {
+		clock_get_uptime(&uptime); absolutetime_to_nanoseconds(uptime, r + 2);
+		r[9] = result;
+		if (readable) for (uint32_t i=0; i<arrsize(regs); ++i) if (regs[i]) r[14+i] = *reinterpret_cast<volatile uint32_t *>(base + regs[i]);
+		if (req) r[18] = *reinterpret_cast<uint32_t *>(req + 0x1C);
+		snprintf(key, sizeof(key), "TGLGMBusLast%u", static_cast<uint32_t>(r[0]) % 32);
 		IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
+		if (r[0] <= 16) {
+			snprintf(key, sizeof(key), "TGLGMBusFirst%u", static_cast<uint32_t>(r[0]));
+			IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
+		}
 	}
 	return result;
 }
