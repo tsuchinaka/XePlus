@@ -27,5 +27,32 @@ template<class IO> bool wait(IO &io,uint32_t mask) {
     io.write(0x4a08,0x40000);
     return false;
 }
+
+template<class IO> inline bool clearOneResetCtl(IO &io,uint32_t reg) {
+    const auto v=io.read(reg);
+    if(v!=0xffffffffU && (v&1U)) {
+        io.write(reg,0x00010000U);
+        return true;
+    }
+    return false;
+}
+
+// Gen12 engines latch RESET_CTL bit 0 (REQUEST_RESET) across domain resets.
+// Native resetGraphicsEngine never clears RESET_CTL after GDRST completes;
+// de-assert only registers that still read bit 0 set in the reset domain.
+template<class IO> inline unsigned clearResetCtl(IO &io,uint32_t mask) {
+    unsigned cleared=0;
+    const bool full=(mask&0x1U)!=0;
+    if(full || (mask&0x2U)) {
+        cleared+=clearOneResetCtl(io,0x20d0U);
+        cleared+=clearOneResetCtl(io,0x180d0U);
+        cleared+=clearOneResetCtl(io,0x1a0d0U);
+    }
+    if(full || (mask&0x4U)) cleared+=clearOneResetCtl(io,0x220d0U);
+    if(full || (mask&0x20U)) cleared+=clearOneResetCtl(io,0x1c00d0U);
+    if(full || (mask&0x80U)) cleared+=clearOneResetCtl(io,0x1d00d0U);
+    if(full || (mask&0x2000U)) cleared+=clearOneResetCtl(io,0x1c80d0U);
+    return cleared;
+}
 }
 #endif

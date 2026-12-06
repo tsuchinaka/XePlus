@@ -444,10 +444,31 @@ __attribute__((noinline)) void tglInstallProgressWatch(KernelPatcher &patcher,si
  IORegistryEntry::getRegistryRoot()->setProperty("TGLProgressWatchReady",ready);
 }
 }
+static void *tglSharedRcsBackupRing {};
+static TGLRecovery::RcsBackup tglSharedRcsBackup {};
+
 void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
+	tglSharedRcsBackup={};
+	tglSharedRcsBackupRing=nullptr;
+	if (auto *ring=TGLRecovery::field<void *>(channel,0x130)) {
+		if (auto *bar=TGLRecovery::field<volatile uint32_t *>(ring,0x50)) {
+			struct ReadIO {
+				volatile uint32_t *bar;
+				uint32_t read(uint32_t reg) { return bar[reg/4]; }
+			} readIO {bar};
+			const auto saved=TGLRecovery::saveRcsBeforeSharedReset(
+				readIO,TGLRecovery::field<uint8_t>(ring,0x40),TGLRecovery::field<uint32_t>(ring,0x70));
+			if (saved.valid) {
+				tglSharedRcsBackup=saved;
+				__atomic_store_n(&tglSharedRcsBackupRing,ring,__ATOMIC_RELEASE);
+			}
+		}
+	}
 	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp);
+	__atomic_store_n(&tglSharedRcsBackupRing,nullptr,__ATOMIC_RELEASE);
+	tglSharedRcsBackup={};
 	uint64_t after {};clock_get_uptime(&after);
 	if (n<arrsize(tglRecoveryRecords)) {
 		auto q=tglRecoveryRecords[n];q[0]=123;q[1]=n+1;q[2]=before;q[3]=after;
@@ -514,7 +535,12 @@ bool tglResetPoll(void *ring) {
         uint64_t now(){uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns;}
         void delay(){IODelay(10);}
     } io{TGLRecovery::field<volatile uint32_t *>(ring,0x50)};
-    return TGLResetPoll::wait(io,TGLRecovery::field<uint32_t>(ring,0x70));
+    const auto mask=TGLRecovery::field<uint32_t>(ring,0x70);
+    if (!TGLResetPoll::wait(io,mask)) return false;
+    TGLResetPoll::clearResetCtl(io,mask);
+    if (__atomic_load_n(&tglSharedRcsBackupRing,__ATOMIC_ACQUIRE)==ring)
+        TGLRecovery::restoreRcsAfterSharedReset(io,tglSharedRcsBackup);
+    return true;
 }
 __attribute__((naked,used)) void tglResetPollBridge() {
     asm volatile(
