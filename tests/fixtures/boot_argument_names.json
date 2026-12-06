@@ -152,6 +152,7 @@
   "-wex-dsi-power-test": [],
   "-wex-no-edp": [],
   "-wex-pmg4": [],
+  "-wex-perf": [],
   "-wex-no-pmg4": [],
   "-wex-vp9": [],
   "-wex-no-teardown-drain": [],

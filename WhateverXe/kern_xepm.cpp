@@ -98,6 +98,7 @@ XEPM::CStateEntry **gXpCStateTablePtr = nullptr;
 thread_call_t gXpTimer = nullptr;
 int gXpPass = 0;
 bool gXpSysctlRegistered = false;
+bool gXpPerfBootArg = false;
 
 static inline uint64_t xpRdmsr(uint32_t msr) {
 	uint32_t lo = 0, hi = 0;
@@ -491,13 +492,11 @@ static int xpSysctlGpuMaxMhz(struct sysctl_oid *, void *, int, struct sysctl_req
 	return 0;
 }
 
-static int xpSysctlProfile(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-	int val = __atomic_load_n(&gXpProfile, __ATOMIC_RELAXED);
-	int err = sysctl_handle_int(nullptr, &val, 0, req);
-	if (err || !req->newptr)
-		return err;
-	if (!XEPM::isValidPowerProfile(val))
-		return EINVAL;
+/**
+ * Applies a validated preset (`XEPM::kProfile*`) to the global knobs and, when
+ * `applyHardware` is true, pushes PL1 and power-plane weights to the MSRs.
+ */
+static XEPM::PowerProfileSpec xpApplyProfilePreset(int val, bool applyHardware) {
 	const auto spec = XEPM::resolvePowerProfile(val, gXpTdpMw);
 	gXpEpp = spec.epp;
 	__atomic_store_n(&gXpGpuMinMhz, spec.gpuMinMhz, __ATOMIC_RELEASE);
@@ -507,13 +506,24 @@ static int xpSysctlProfile(struct sysctl_oid *, void *, int, struct sysctl_req *
 	gXpPolicyUserSet = (val != XEPM::kProfileBalanced);
 	gXpTargetPp0Policy = spec.pp0Policy;
 	gXpTargetPp1Policy = spec.pp1Policy;
-	if (gXpRaplUnitShift) {
+	if (applyHardware && gXpRaplUnitShift) {
 		(void)xpApplyPowerLimit(spec.pl1Mw, -1);
 		(void)xpWrmsrSafe(XEPM::kMsrPp0Policy, static_cast<uint64_t>(spec.pp0Policy));
 		(void)xpWrmsrSafe(XEPM::kMsrPp1Policy, static_cast<uint64_t>(spec.pp1Policy));
 		xpRefreshRapl();
 	}
 	__atomic_store_n(&gXpProfile, val, __ATOMIC_RELEASE);
+	return spec;
+}
+
+static int xpSysctlProfile(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+	int val = __atomic_load_n(&gXpProfile, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(nullptr, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!XEPM::isValidPowerProfile(val))
+		return EINVAL;
+	const auto spec = xpApplyProfilePreset(val, true);
 	xpPublishState();
 	SYSLOG("xepm", "profile=%d applied (pl1=%d mW pp0=%d pp1=%d epp=%d gpu=%d..%d MHz)",
 	       val, spec.pl1Mw, spec.pp0Policy, spec.pp1Policy, spec.epp, spec.gpuMinMhz, spec.gpuMaxMhz);
@@ -674,6 +684,9 @@ static void xpApply(thread_call_param_t, thread_call_param_t) {
 	xpTuneCStates();
 	xpSleepDriverlessPci();
 	xpInitRapl();
+	if (gXpPerfBootArg && gXpPass == 0 && !gXpPl1UserSet && !gXpPolicyUserSet &&
+	    __atomic_load_n(&gXpProfile, __ATOMIC_RELAXED) == XEPM::kProfileBalanced)
+		(void)xpApplyProfilePreset(XEPM::kProfilePerformance, false);
 	xpAutoApplyRapl();
 	xpEnsureWakeInterest();
 	xpPublishState();
@@ -752,6 +765,8 @@ bool xePmEnabled() {
 void xePmInstall(KernelPatcher &patcher) {
 	if (!xePmEnabled())
 		return;
+
+	gXpPerfBootArg = checkKernelArgument("-wex-perf");
 
 	uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
 	xpCpuid(0x00, eax, ebx, ecx, edx);
