@@ -715,7 +715,7 @@ SYSCTL_PROC(_debug_xepm, OID_AUTO, pp0_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 SYSCTL_PROC(_debug_xepm, OID_AUTO, pp1_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, XEPM::kMsrPp1Policy, xpSysctlPolicy, "I", "iGPU PP1 power plane priority (0..31)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, gpu_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlGpuMinMhz, "I", "HostRPS active GT floor in MHz (0=stock, 100..1250)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, gpu_max_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlGpuMaxMhz, "I", "HostRPS active GT ceiling in MHz (0=stock RP0, 100..1250)");
-SYSCTL_PROC(_debug_xepm, OID_AUTO, profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlProfile, "I", "Atomic power profile (0=balanced, 1=perf, 2=quiet, 3=gpu, -1=custom)");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, xpSysctlProfile, "I", "Atomic power profile (0=balanced, 1=perf, 2=quiet, 3=gpu, -1=custom)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, fence_kick, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlFenceKick, "I", "IOAccelFenceMachine missed flush-notify recheck (0=off, 1=on)");
 SYSCTL_INT(_debug_xepm, OID_AUTO, fence_misses, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpFenceMisses, 0, "Flush-notify interrupts with unchanged stamp cache");
 SYSCTL_INT(_debug_xepm, OID_AUTO, fence_kicks, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpFenceKicks, 0, "Delayed 200us stamp rechecks that kicked IOAccelFenceMachine");

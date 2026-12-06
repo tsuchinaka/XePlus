@@ -1,10 +1,12 @@
 # XeMenuBar (personal tool)
 
-Menu-bar monitor for XePlus on Tiger Lake G4. Shows CPU %, RAM, package/core
-temperatures, RAPL watts, requested vs actual GT clock, the loaded XePlus
-version with its readiness flags, the Metal device, and the Vulkan API version
-enumerated from the first MoltenVK found on the system (`XE_VULKAN_LIB`
-overrides the search).
+Menu-bar monitor and live power-profile switcher for XePlus on Tiger Lake G4.
+Shows CPU %, RAM, package/core temperatures, RAPL watts, requested vs actual GT
+clock, live 4-stop `debug.xepm.profile` slider (`Quiet`, `Balanced`, `GPU Focus`,
+`Performance` via `CTLFLAG_ANYBODY`, with admin elevation fallback on older
+kexts and optional apply-on-launch persistence), the loaded XePlus version with
+its readiness flags, the Metal device, and the Vulkan API version enumerated
+from the first MoltenVK found on the system (`XE_VULKAN_LIB` overrides the search).
 
 Data sources: Mach CPU/RAM counters, the non-root `debug.xepm.sensors`
 sysctl snapshot, IORegistry properties, `MTLCreateSystemDefaultDevice()`, and
