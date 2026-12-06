@@ -47,6 +47,7 @@
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_handoff.hpp"
 #include "kern_tgl_edp_handoff.hpp"
+#include "kern_tgl_hdmi_audio.hpp"
 
 namespace {
 enum TGLBootPhase : unsigned { Unseen, Available, Checking, Retained, Finished };
@@ -13778,6 +13779,8 @@ bool XE::processFramebufferKext(KernelPatcher &patcher,size_t index,mach_vm_addr
  // remain available. The common start gate never enters native startup then.
  framebufferBackendInstalled=display13FramebufferRequested ?
   processDisplay13Framebuffer(patcher,index,address,size) : processKextFull(patcher,index,address,size);
+ if(!display13FramebufferRequested)
+  TGLHDMIAudio::processFramebuffer(patcher,index,address,size);
  uint32_t record[]={1,routed,framebufferDonorCommonReady,framebufferBackendInstalled};
  IORegistryEntry::getRegistryRoot()->setProperty("WEXFramebufferInstallation",record,sizeof(record));
  return true;
@@ -13863,6 +13866,8 @@ bool XE::wrapFramebufferStart(IOService *that,IOService *provider) {
  __atomic_store_n(&s->framebufferStartedController,accepted?static_cast<void *>(that):nullptr,__ATOMIC_RELEASE);
  s->framebufferStartInProgress=false;
  IORecursiveLockUnlock(s->tglPathPoolLock);
+ if(accepted && !s->display13FramebufferRequested)
+  TGLHDMIAudio::onFramebufferStarted(that,s->tglEnablePG,s->tglDisablePG);
  return accepted;
 }
 
