@@ -50,6 +50,8 @@ static bool gMainReady {};
 static bool gFbReady {};
 
 static mach_vm_address_t gOrgSetupRes {};
+static mach_vm_address_t gOrgPowerInit {};
+static mach_vm_address_t gEnablePG {};
 static mach_vm_address_t gFbGetDDC {};
 static mach_vm_address_t gFbSetAudioProps {};
 static mach_vm_address_t gExecCmdFn {};
@@ -62,7 +64,8 @@ static mach_vm_address_t gOrgCanDiscover {};
 static mach_vm_address_t gOrgConstructDiscover {};
 
 // Static telemetry and small buffers (keeps kernel stack frames tiny).
-static uint32_t gResetRec[8] {};      // {calls, wakes, pwrCtl2, freqBefore, freqAfter, pinBuf, chickBefore, chickAfter}
+static uint32_t gResetRec[9] {};      // {calls, wakes, pwrCtl2, freqBefore, freqAfter, pinBuf, chickBefore, chickAfter, waitMs}
+static uint32_t gPg3Rec[5] {};        // {pwrBefore, pwrAfter, freqBefore, freqAfter, pinBufAfter}
 static uint32_t gCodecTable[6 + 24 * 4] {};
 static bool     gCodecProbed {};
 static uint64_t gDiscoverRec[8] {};
@@ -194,7 +197,16 @@ static IOReturn wrapResetAudioController(void *self, bool arg1, bool arg2) {
 		barMap = gGpu->mapDeviceMemoryWithRegister(0x10U, kIOMapInhibitCache);
 		if (barMap && barMap->getLength() >= 0x70000U && barMap->getVirtualAddress()) {
 			base = reinterpret_cast<volatile uint8_t *>(barMap->getVirtualAddress());
-			const uint32_t pwr2 = *reinterpret_cast<volatile uint32_t *>(base + kRegPwrWellCtl2);
+			uint32_t pwr2 = *reinterpret_cast<volatile uint32_t *>(base + kRegPwrWellCtl2);
+			// If AppleHDAController raced slightly ahead of AppleIntelPowerWell::init,
+			// wait bounded up to 1500 ms for the framebuffer's PG3 reference to come up.
+			uint32_t waitedMs = 0;
+			while (!pg3Powered(pwr2) && !__atomic_load_n(&gPg3Held, __ATOMIC_ACQUIRE) && waitedMs < 1500U) {
+				IOSleep(10);
+				waitedMs += 10U;
+				pwr2 = *reinterpret_cast<volatile uint32_t *>(base + kRegPwrWellCtl2);
+			}
+			gResetRec[8] = waitedMs;
 			gResetRec[2] = pwr2;
 			// Only wake the display codec when PG3 is verified powered ON;
 			// waking while PG3 is off creates an unresponsive codec husk.
@@ -800,6 +812,30 @@ void TGLHDMIAudio::configure(IOPCIDevice *gpu, const XELP::Profile &profile) {
 	gActive = true;
 }
 
+static void acquirePg3FromPowerWell(void *power, void *controller, mach_vm_address_t enablePG) {
+	if (!gActive || __atomic_load_n(&gPg3Held, __ATOMIC_ACQUIRE) || !power || !enablePG) return;
+	auto ctl = reinterpret_cast<uint8_t *>(controller);
+	auto access = ctl ? *reinterpret_cast<uint8_t **>(ctl + 0xC40) : nullptr;
+	auto mmio = access ? *reinterpret_cast<volatile uint8_t **>(access + 0x50) : nullptr;
+	if (mmio) gPg3Rec[0] = *reinterpret_cast<volatile uint32_t *>(mmio + kRegPwrWellCtl2);
+	// Hold one balanced PG3 reference through Apple's own AppleIntelPowerWell
+	// refcount so Display Audio stays powered across HDA controller enumeration
+	// and restorePowerWellsState automatically restores PG3 after sleep/wake.
+	reinterpret_cast<void (*)(void *, uint32_t)>(enablePG)(power, 3U);
+	if (mmio) {
+		gPg3Rec[1] = *reinterpret_cast<volatile uint32_t *>(mmio + kRegPwrWellCtl2);
+		repairFreqAndPinBuf(mmio, gPg3Rec[2], gPg3Rec[3], gPg3Rec[4]);
+	}
+	__atomic_store_n(&gPg3Held, true, __ATOMIC_RELEASE);
+	publishBool("TGLHDMIAudioPG3Held", true);
+	publishBytes("TGLHDMIAudioPG3State", gPg3Rec, sizeof(gPg3Rec));
+}
+
+static void wrapPowerWellInit(void *power, void *controller) {
+	FunctionCast(wrapPowerWellInit, gOrgPowerInit)(power, controller);
+	acquirePg3FromPowerWell(power, controller, gEnablePG);
+}
+
 bool TGLHDMIAudio::processFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	if (!gActive || gFbReady) return gFbReady;
 	gFbGetDDC = patcher.solveSymbol<mach_vm_address_t>(
@@ -808,11 +844,15 @@ bool TGLHDMIAudio::processFramebuffer(KernelPatcher &patcher, size_t index, mach
 	gFbSetAudioProps = patcher.solveSymbol<mach_vm_address_t>(
 		index, "__ZN21AppleIntelFramebuffer18setAudioPropertiesEv", address, size);
 	patcher.clearError();
+	gEnablePG = patcher.solveSymbol<mach_vm_address_t>(
+		index, "__ZN19AppleIntelPowerWell17enablePowerWellPGEj", address, size);
+	patcher.clearError();
 	if (!gFbGetDDC) return false;
-	KernelPatcher::RouteRequest route {
-		"__ZN21AppleIntelFramebuffer21setupDisplayResourcesEv", wrapSetupDisplayResources, gOrgSetupRes
+	KernelPatcher::RouteRequest routes[] {
+		{ "__ZN21AppleIntelFramebuffer21setupDisplayResourcesEv", wrapSetupDisplayResources, gOrgSetupRes },
+		{ "__ZN19AppleIntelPowerWell4initEP31AppleIntelFramebufferController", wrapPowerWellInit, gOrgPowerInit }
 	};
-	gFbReady = patcher.routeMultiple(index, &route, 1, address, size);
+	gFbReady = patcher.routeMultiple(index, routes, arrsize(routes), address, size);
 	patcher.clearError();
 	publishBool("TGLHDMIAudioFBReady", gFbReady);
 	publishBool("TGLHDMIAudioReady", gControllerReady && gMainReady && gFbReady);
@@ -820,24 +860,8 @@ bool TGLHDMIAudio::processFramebuffer(KernelPatcher &patcher, size_t index, mach
 }
 
 void TGLHDMIAudio::onFramebufferStarted(IOService *controller, mach_vm_address_t enablePG, mach_vm_address_t /*disablePG*/) {
-	if (!gActive || gPg3Held || !controller || !enablePG) return;
+	if (!gActive || __atomic_load_n(&gPg3Held, __ATOMIC_ACQUIRE) || !controller || !enablePG) return;
 	auto ctl = reinterpret_cast<uint8_t *>(controller);
 	auto power = *reinterpret_cast<void **>(ctl + 0xC8);
-	if (!power) return;
-	// Hold one balanced PG3 reference through Apple's own AppleIntelPowerWell
-	// refcount so Display Audio stays powered across HDA controller enumeration
-	// and restorePowerWellsState automatically restores PG3 after sleep/wake.
-	reinterpret_cast<void (*)(void *, uint32_t)>(enablePG)(power, 3U);
-	gPg3Held = true;
-	publishBool("TGLHDMIAudioPG3Held", true);
-
-	auto access = *reinterpret_cast<uint8_t **>(ctl + 0xC40);
-	auto mmio = access ? *reinterpret_cast<volatile uint8_t **>(access + 0x50) : nullptr;
-	if (mmio) {
-		uint32_t fBefore = 0, fAfter = 0, pbAfter = 0;
-		repairFreqAndPinBuf(mmio, fBefore, fAfter, pbAfter);
-		gResetRec[3] = fBefore;
-		gResetRec[4] = fAfter;
-		gResetRec[5] = pbAfter;
-	}
+	acquirePg3FromPowerWell(power, controller, enablePG);
 }
