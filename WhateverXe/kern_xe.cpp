@@ -514,7 +514,10 @@ bool tglResetPoll(void *ring) {
         uint64_t now(){uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns;}
         void delay(){IODelay(10);}
     } io{TGLRecovery::field<volatile uint32_t *>(ring,0x50)};
-    return TGLResetPoll::wait(io,TGLRecovery::field<uint32_t>(ring,0x70));
+    const auto mask=TGLRecovery::field<uint32_t>(ring,0x70);
+    if (!TGLResetPoll::wait(io,mask)) return false;
+    TGLResetPoll::clearResetCtl(io,mask);
+    return true;
 }
 __attribute__((naked,used)) void tglResetPollBridge() {
     asm volatile(
