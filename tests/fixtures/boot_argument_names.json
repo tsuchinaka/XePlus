@@ -158,5 +158,6 @@
   "-wex-noccs": [],
   "-wex-ccs": [],
   "-wex-guc": [],
+  "-wex-no-hdmi-audio": [],
   "-wex-diag": []
 }

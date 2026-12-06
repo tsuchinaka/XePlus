@@ -4225,7 +4225,6 @@ void XE::init() {
     lilu.onKextLoadForce(&kextAppleIntelTGLCompat);
     lilu.onKextLoadForce(&kextIntelTGL);
     lilu.onKextLoadForce(&kextIntelTGLFb);
-    TGLHDMIAudio::init();
 }
 
 void XE::selectProfile(const XELP::Profile &profile) {
