@@ -10,6 +10,8 @@ alignas(16) uint8_t owner[0x1300],otherOwner[0x1300],scheduler[0x200],otherSched
 alignas(16) uint8_t events[0x10],otherEvents[0x10],ringVT[0x200],schedulerVT[0x200],eventsVT[0x200];
 uint32_t tglRecoveryCalls {},tglRecoveryReturns {};
 uint64_t tglRecoveryRecords[16][16] {},ticks {};
+void *tglSharedRcsBackupRing {};
+TGLRecovery::RcsBackup tglSharedRcsBackup {};
 unsigned resets,resumes,stage;bool nativeOK,replaceScheduler,replaceOwner,timeout,expectStamp;
 uint32_t initialFailures;
 using TGLRecovery::field;
