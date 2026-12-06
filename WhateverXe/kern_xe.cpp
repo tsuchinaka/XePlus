@@ -2754,6 +2754,8 @@ void tglFBIRQState(uint64_t *q,void *controller,uint64_t arg,uintptr_t caller) {
 }
 TGLHostRecord *tglFBIRQBegin(unsigned kind,void *controller,uint64_t arg,uintptr_t caller) {
  if (!controller) return nullptr;
+ if (!tglDiagEnabled && __builtin_expect(__atomic_load_n(&tglFBIRQCount[kind], __ATOMIC_RELAXED) >= 16, 1))
+  return nullptr;
  const auto n=__sync_fetch_and_add(&tglFBIRQCount[kind],1);if (n>=16) return nullptr;
  auto &r=tglFBIRQ[kind][n];tglFBIRQState(r.q,controller,arg,caller);__atomic_store_n(&r.ready,1,__ATOMIC_RELEASE);return &r;
 }
@@ -16550,6 +16552,8 @@ bool XE::wrapTGLAcceleratorEngine(IOService *that) {
 // scheduling here. Keep entry/return and caller to distinguish hardware callbacks
 // from software dispatch, including contention at the streamer's native lock.
 static TGLHostRecord *tglHostIRQBegin(unsigned kind,void *object,uint64_t arg,int count,uintptr_t caller) {
+ if (!tglDiagEnabled && __builtin_expect(__atomic_load_n(&tglHost.irqCount[kind], __ATOMIC_RELAXED) >= 32, 1))
+  return nullptr;
  auto x=static_cast<uint8_t *>(object);
  if (!tglHost.owner || !x || *reinterpret_cast<void **>(x+0x10)!=tglHost.owner) return nullptr;
  const auto n=__sync_fetch_and_add(&tglHost.irqCount[kind],1);if (n>=32) return nullptr;
@@ -17531,7 +17535,8 @@ void XE::wrapTGLFastCopy(void *context,void *params,const void *rects,void *work
 // unknown to avoid an extra forcewake or read of a status register here.
 void XE::wrapTGLHostCSB(void *streamer,uint32_t *entry,uint32_t *index) {
  auto x=static_cast<uint8_t *>(streamer);uint32_t n=arrsize(tglHost.csb);
- if (tglHost.owner && *reinterpret_cast<void **>(x+0x10)==tglHost.owner && entry && index)
+ if ((tglDiagEnabled || __builtin_expect(__atomic_load_n(&tglHost.csbs, __ATOMIC_RELAXED) < arrsize(tglHost.csb), 0)) &&
+     tglHost.owner && *reinterpret_cast<void **>(x+0x10)==tglHost.owner && entry && index)
   n=__sync_fetch_and_add(&tglHost.csbs,1);
  volatile uint32_t *raw=nullptr;
  if (n<arrsize(tglHost.csb)) {
@@ -17691,7 +17696,8 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
   if (io.engine==0 && (nativeFlags&0x1800)==0x800) renderWakeOwner=io.owner;
  }
  auto x=static_cast<uint8_t *>(streamer); uint32_t n=arrsize(tglHost.submit);
- if (tglHost.owner && *reinterpret_cast<void **>(x+0x10)==tglHost.owner)
+ if ((tglDiagEnabled || __builtin_expect(__atomic_load_n(&tglHost.submits, __ATOMIC_RELAXED) < arrsize(tglHost.submit), 0)) &&
+     tglHost.owner && *reinterpret_cast<void **>(x+0x10)==tglHost.owner)
   n=__sync_fetch_and_add(&tglHost.submits,1);
  if (renderWakeOwner) {
   if (n<arrsize(tglHost.submit)) {
@@ -17901,7 +17907,8 @@ void XE::wrapAlderLakeNExecutionWake(void *owner,bool enable,unsigned domains,un
 
 bool XE::wrapTGLHostWait(void *ring,uint32_t *stamp,uint32_t target,uint32_t timeout) {
  auto x=static_cast<uint8_t *>(ring);uint32_t n=arrsize(tglHost.wait);
- if (tglHost.owner && *reinterpret_cast<void **>(x+0x10)==tglHost.owner &&
+ if ((tglDiagEnabled || __builtin_expect(__atomic_load_n(&tglHost.waits, __ATOMIC_RELAXED) < arrsize(tglHost.wait), 0)) &&
+     tglHost.owner && *reinterpret_cast<void **>(x+0x10)==tglHost.owner &&
   (tglHost.startupDone || tglHost.startThread==reinterpret_cast<uintptr_t>(current_thread()))) n=__sync_fetch_and_add(&tglHost.waits,1);
  if (n<arrsize(tglHost.wait)) {
   auto &r=tglHost.wait[n];auto q=r.q;tglHostClock(q);
@@ -21461,7 +21468,7 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 	tglFBIRQEnd(irq,0);
 	if (reg < 0x4A000 || reg >= 0x4C000) return;
 	const auto thread = reinterpret_cast<uintptr_t>(current_thread());
-	for (auto &slot : tglGammaObservations) if (__sync_fetch_and_add(&slot.thread, 0) == thread) {
+	for (auto &slot : tglGammaObservations) if (__atomic_load_n(&slot.thread, __ATOMIC_ACQUIRE) == thread) {
 		if (slot.count < arrsize(slot.writes)) slot.writes[slot.count++] = (uint64_t(reg) << 32) | value;
 		else ++slot.dropped;
 		// The 10-bit uploader's final EXT2_MAX write precedes its unlock.
@@ -21502,7 +21509,7 @@ void XE::wrapTGLGamma10(void *path, void *transaction, uint32_t control) {
 	const auto thread = reinterpret_cast<uintptr_t>(current_thread());
 	TGLGammaObservation *slot = nullptr;
 	// A nested upload is retained but marks its parent's record ambiguous.
-	for (auto &entry : tglGammaObservations) if (__sync_fetch_and_add(&entry.thread, 0) == thread) {
+	for (auto &entry : tglGammaObservations) if (__atomic_load_n(&entry.thread, __ATOMIC_ACQUIRE) == thread) {
 		FunctionCast(wrapTGLGamma10, callbackXE->orgTGLGamma10)(path, transaction, control);
 		++entry.dropped;
 		return;
