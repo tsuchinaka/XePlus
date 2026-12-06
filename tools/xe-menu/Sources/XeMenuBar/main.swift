@@ -425,6 +425,73 @@ final class FlagChipView: NSView {
     }
 }
 
+final class StatusBarMetricView: NSView {
+    private let cpuLabel = NSTextField(labelWithString: "—%")
+    private let gpuLabel = NSTextField(labelWithString: "— MHz")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+        let symCfg = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .semibold)
+
+        func makeRow(_ symbol: String, _ label: NSTextField) -> NSStackView {
+            let iv = NSImageView()
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(symCfg) {
+                img.isTemplate = true
+                iv.image = img
+            }
+            iv.imageAlignment = .alignCenter
+            iv.widthAnchor.constraint(equalToConstant: 11).isActive = true
+            iv.heightAnchor.constraint(equalToConstant: 10).isActive = true
+
+            label.font = font
+            label.textColor = .labelColor
+            label.lineBreakMode = .byClipping
+
+            let row = NSStackView(views: [iv, label])
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 3.5
+            return row
+        }
+
+        let top = makeRow("cpu", cpuLabel)
+        let bottom = makeRow("display", gpuLabel)
+
+        let stack = NSStackView(views: [top, bottom])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = -1
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    // Pass all mouse events straight through to NSStatusBarButton.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(cpu: String, gpuMhz: UInt32?) {
+        cpuLabel.stringValue = cpu
+        if let mhz = gpuMhz {
+            gpuLabel.stringValue = "\(mhz) MHz"
+        } else {
+            gpuLabel.stringValue = "— MHz"
+        }
+    }
+}
+
 // MARK: - App
 
 @MainActor
@@ -435,6 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var statusItem: NSStatusItem!
+    private var statusMetricView: StatusBarMetricView!
     private var popover: NSPopover!
     private var timer: Timer?
 
@@ -495,13 +563,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.prohibited)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusMetricView = StatusBarMetricView(frame: .zero)
         if let button = statusItem.button {
-            let icon = NSImage(systemSymbolName: "gauge.with.needle.33percent", accessibilityDescription: "XeMenuBar")
-            icon?.isTemplate = true
-            button.image = icon
-            button.imagePosition = .imageLeading
-            button.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-            button.title = "Xe…"
+            button.title = ""
+            button.image = nil
+            button.addSubview(statusMetricView)
+            NSLayoutConstraint.activate([
+                statusMetricView.leadingAnchor.constraint(equalTo: button.leadingAnchor),
+                statusMetricView.topAnchor.constraint(equalTo: button.topAnchor),
+                statusMetricView.bottomAnchor.constraint(equalTo: button.bottomAnchor),
+            ])
+            statusItem.length = max(66, ceil(statusMetricView.fittingSize.width))
             button.action = #selector(togglePopover)
             button.target = self
         }
@@ -766,7 +838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         header.alignment = .centerY
         header.spacing = 9
 
-        let badgeIcon = makeIconBadge("gauge.with.needle.33percent", tint: .systemBlue)
+        let badgeIcon = makeIconBadge("gauge.with.dots.needle.67percent", tint: .systemBlue)
         let titleCol = NSStackView()
         titleCol.orientation = .vertical
         titleCol.alignment = .leading
@@ -1014,10 +1086,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let showDetails = forceDetails || popover.isShown
 
         let sensorSample = readSensorData().map(decodeSensor)
-        if let s = sensorSample, s.gtActMhz > 0 {
-            statusItem.button?.title = "CPU \(lastCpuText) · \(s.gtActMhz)MHz"
-        } else {
-            statusItem.button?.title = "CPU \(lastCpuText)"
+        statusMetricView.update(cpu: lastCpuText, gpuMhz: sensorSample?.gtActMhz)
+        let targetW = max(66, ceil(statusMetricView.fittingSize.width))
+        if abs(statusItem.length - targetW) > 0.5 {
+            statusItem.length = targetW
         }
 
         if !showDetails {
