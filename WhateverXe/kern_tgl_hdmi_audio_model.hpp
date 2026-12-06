@@ -128,10 +128,28 @@ inline uint32_t buildEld(const uint8_t *edid, uint32_t edidLen, bool hdmiMode,
 		}
 		i += 1U + len;
 	}
+	if (sadCount == 0 && (cea[3] & 0x40U) != 0U) {
+		// Sink advertises CEA Basic Audio without explicit Short Audio Descriptors:
+		// synthesize a standard 2ch LPCM 32/44.1/48 kHz (16/20/24-bit) SAD so ELD stays valid.
+		sads[0] = 0x09U;
+		sads[1] = 0x07U;
+		sads[2] = 0x07U;
+		if (speakerAlloc == 0U) speakerAlloc = 0x01U;
+		sadCount = 1U;
+	}
 	if (sadCount == 0) return 0;
 
 	const uint32_t maxSads = (cap > 20U + mnl) ? ((cap - 20U - mnl) / 3U) : 0U;
 	if (sadCount > maxSads) sadCount = maxSads;
+	if (sadCount == 0 && (cea[3] & 0x40U) != 0U) {
+		// Sink advertises CEA Basic Audio without explicit Short Audio Descriptors:
+		// synthesize a standard 2ch LPCM 32/44.1/48 kHz (16/20/24-bit) SAD so ELD stays valid.
+		sads[0] = 0x09U;
+		sads[1] = 0x07U;
+		sads[2] = 0x07U;
+		if (speakerAlloc == 0U) speakerAlloc = 0x01U;
+		sadCount = 1U;
+	}
 	if (sadCount == 0) return 0;
 
 	// HDA ELD v2 header (Intel HDA spec 7.3.3.36).
@@ -149,6 +167,10 @@ inline uint32_t buildEld(const uint8_t *edid, uint32_t edidLen, bool hdmiMode,
 	memcpy(out + 20U + mnl, sads, sadCount * 3U);
 	out[2] = static_cast<uint8_t>((rawLen - 4U + 3U) / 4U); // Baseline_ELD_Len in dwords
 	return (rawLen + 3U) & ~3U;
+}
+
+inline bool shouldStripCodecConfigId(uint32_t entryCodecId, uint32_t deviceVendorId) {
+	return entryCodecId != 0U && deviceVendorId != 0U && entryCodecId != deviceVendorId;
 }
 
 // Build CEA-861 Audio InfoFrame for HDMI (14 bytes with checksum) or

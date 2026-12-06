@@ -96,5 +96,24 @@ int main() {
 	buildAudioInfoFrame(false, 2U, info, infoLen);
 	assert(infoLen == 11U);
 	assert(info[0] == 0x84U && info[1] == 0x1BU && info[2] == 0x44U && info[3] == 1U);
+
+	// 7. Basic-audio CEA fallback SAD when no explicit Short Audio Descriptors exist.
+	uint8_t basicAudioEdid[256] {};
+	basicAudioEdid[128] = 0x02U;
+	basicAudioEdid[130] = 4U;     // DTD offset = 4 (no CEA data blocks)
+	basicAudioEdid[131] = 0x40U;  // Basic Audio supported
+	sads = 0;
+	const uint32_t basicLen = buildEld(basicAudioEdid, sizeof(basicAudioEdid), true, eld, sizeof(eld), sads);
+	assert(basicLen == 24U && sads == 1U);
+	assert(eld[20] == 0x09U && eld[21] == 0x07U && eld[22] == 0x07U);
+
+	// Non-audio CEA without Basic Audio bit or SADs still returns 0.
+	basicAudioEdid[131] = 0x00U;
+	assert(buildEld(basicAudioEdid, sizeof(basicAudioEdid), true, eld, sizeof(eld), sads) == 0U);
+
+	// 8. Intel vs foreign (e.g. ALC236) HDAConfigDefault CodecID filter.
+	assert(shouldStripCodecConfigId(0x10EC0236U, 0x80862812U));
+	assert(!shouldStripCodecConfigId(0x80862812U, 0x80862812U));
+	assert(!shouldStripCodecConfigId(0U, 0x80862812U));
 	return 0;
 }
