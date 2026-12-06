@@ -485,6 +485,56 @@ inline bool isValidGpuMinMhz(int mhz) {
 	return mhz == 0 || (mhz >= 100 && mhz <= 1250);
 }
 
+// Atomic live power profiles exposed via sysctl debug.xepm.profile.
+// Values 0..3 are writable presets; -1 is reported after manual overrides.
+enum PowerProfileId : int {
+	kProfileCustom      = -1,
+	kProfileBalanced    = 0,
+	kProfilePerformance = 1,
+	kProfileQuiet       = 2,
+	kProfileGpuFocus    = 3
+};
+
+struct PowerProfileSpec {
+	int pl1Mw;
+	int pp0Policy;
+	int pp1Policy;
+	int epp;
+	int gpuMinMhz;
+	int gpuMaxMhz;
+};
+
+constexpr bool isValidPowerProfile(int id) {
+	return id >= kProfileBalanced && id <= kProfileGpuFocus;
+}
+
+// Resolve a preset while respecting package nominal TDP (when known) and safe PL1 bounds.
+inline PowerProfileSpec resolvePowerProfile(int id, uint32_t tdpMw) {
+	PowerProfileSpec spec { static_cast<int>(kRaplPl1MaxMw), kAutoPp0Policy, kAutoPp1Policy, -1, 0, 0 };
+	switch (id) {
+	case kProfilePerformance:
+		spec = { static_cast<int>(kRaplPl1MaxMw), 8, 28, 64, 0, 0 };
+		break;
+	case kProfileQuiet:
+		spec = { 15000, 16, 12, 192, 0, 750 };
+		break;
+	case kProfileGpuFocus:
+		// Measured +12.6% 3D FPS under combined 3D+CPU load on 15 W shared-TDP TGL-U G4.
+		spec = { static_cast<int>(kRaplPl1MaxMw), 2, 31, 160, 0, 0 };
+		break;
+	case kProfileBalanced:
+	default:
+		break;
+	}
+	if (tdpMw >= kRaplPl1MinMw && tdpMw <= kRaplPl1MaxMw && spec.pl1Mw > static_cast<int>(tdpMw))
+		spec.pl1Mw = static_cast<int>(tdpMw);
+	if (spec.pl1Mw < static_cast<int>(kRaplPl1MinMw))
+		spec.pl1Mw = static_cast<int>(kRaplPl1MinMw);
+	if (spec.pl1Mw > static_cast<int>(kRaplPl1MaxMw))
+		spec.pl1Mw = static_cast<int>(kRaplPl1MaxMw);
+	return spec;
+}
+
 // Decode CPUID leaf 1 EAX and match Intel Tiger Lake-U (0x8C) / Tiger Lake-H (0x8D).
 constexpr bool isTigerLakeCpu(uint32_t cpuid1Eax) {
 	const uint32_t baseFamily = (cpuid1Eax >> 8) & 0xFU;

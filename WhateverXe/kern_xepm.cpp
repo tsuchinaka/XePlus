@@ -37,6 +37,7 @@ int gXpCstThrAdj = 0;
 int gXpD3Count = 0;
 int gXpGpuMinMhz = 0;      // 0 = stock HostRPS, or 100..1250 MHz active floor
 int gXpGpuMaxMhz = 0;      // 0 = stock RP0 cap, or 100..1250 MHz active ceiling
+int gXpProfile = XEPM::kProfileBalanced; // 0=balanced, 1=perf, 2=quiet, 3=gpu, -1=custom
 int gXpFenceKick = 1;      // 1 = enabled under -wex-pmg4 (0 = live A/B off)
 int gXpCstActive = 1;      // 1 = C6/C8/C10 tuned table active, 0 = original XCPM table restored
 int gXpHybridCpu = 0;      // 1 on Intel hybrid P/E CPUs (ADL/RPL broad support, untested)
@@ -73,6 +74,10 @@ volatile uint32_t *gXpMchRapl = nullptr;
 bool gXpRaplProbed = false;
 bool gXpPl1UserSet = false;
 bool gXpPolicyUserSet = false;
+int gXpTargetPl1Mw = -1;
+int gXpTargetPl2Mw = -1;
+int gXpTargetPp0Policy = -1;
+int gXpTargetPp1Policy = -1;
 int gXpWakeCount = 0;
 IONotifier *gXpPmNotifier = nullptr;
 
@@ -293,23 +298,36 @@ static void xpAutoApplyRapl() {
 	if (!gXpRaplUnitShift)
 		return;
 	bool changed = false;
-	if (!gXpPl1UserSet && !(gXpRaplFlags & static_cast<int>(XEPM::kRaplLockMsrBit | XEPM::kRaplLockMchbarBit))) {
-		const uint32_t targetPl1 = XEPM::recommendedAutoPl1Mw(gXpTdpMw, gXpMsrPl1Mw, gXpMchPl1Mw);
-		if (targetPl1 > 0 && xpApplyPowerLimit(static_cast<int>(targetPl1), -1) == 0)
-			changed = true;
+	const bool unlocked = !(gXpRaplFlags & static_cast<int>(XEPM::kRaplLockMsrBit | XEPM::kRaplLockMchbarBit));
+	if (unlocked) {
+		if (gXpPl1UserSet) {
+			const bool needPl1 = gXpTargetPl1Mw > 0 &&
+				(gXpMsrPl1Mw != static_cast<uint32_t>(gXpTargetPl1Mw) ||
+				 (gXpMchPl1Mw != 0 && gXpMchPl1Mw != static_cast<uint32_t>(gXpTargetPl1Mw)));
+			const bool needPl2 = gXpTargetPl2Mw > 0 &&
+				(gXpMsrPl2Mw != static_cast<uint32_t>(gXpTargetPl2Mw) ||
+				 (gXpMchPl2Mw != 0 && gXpMchPl2Mw != static_cast<uint32_t>(gXpTargetPl2Mw)));
+			if ((needPl1 || needPl2) &&
+			    xpApplyPowerLimit(needPl1 ? gXpTargetPl1Mw : -1, needPl2 ? gXpTargetPl2Mw : -1) == 0)
+				changed = true;
+		} else {
+			const uint32_t targetPl1 = XEPM::recommendedAutoPl1Mw(gXpTdpMw, gXpMsrPl1Mw, gXpMchPl1Mw);
+			if (targetPl1 > 0 && xpApplyPowerLimit(static_cast<int>(targetPl1), -1) == 0)
+				changed = true;
+		}
 	}
-	if (!gXpPolicyUserSet) {
-		if (gXpPp0Policy != XEPM::kAutoPp0Policy &&
-		    xpWrmsrSafe(XEPM::kMsrPp0Policy, static_cast<uint64_t>(XEPM::kAutoPp0Policy)))
-			changed = true;
-		if (gXpPp1Policy != XEPM::kAutoPp1Policy &&
-		    xpWrmsrSafe(XEPM::kMsrPp1Policy, static_cast<uint64_t>(XEPM::kAutoPp1Policy)))
-			changed = true;
-	}
+	const int wantPp0 = (gXpPolicyUserSet && gXpTargetPp0Policy >= 0) ? gXpTargetPp0Policy : XEPM::kAutoPp0Policy;
+	const int wantPp1 = (gXpPolicyUserSet && gXpTargetPp1Policy >= 0) ? gXpTargetPp1Policy : XEPM::kAutoPp1Policy;
+	if (gXpPp0Policy != wantPp0 &&
+	    xpWrmsrSafe(XEPM::kMsrPp0Policy, static_cast<uint64_t>(wantPp0)))
+		changed = true;
+	if (gXpPp1Policy != wantPp1 &&
+	    xpWrmsrSafe(XEPM::kMsrPp1Policy, static_cast<uint64_t>(wantPp1)))
+		changed = true;
 	if (changed) {
 		xpRefreshRapl();
-		SYSLOG("xepm", "auto G4 power applied: msr=%u/%u mW mch=%u/%u mW pp0=%d pp1=%d",
-		       gXpMsrPl1Mw, gXpMsrPl2Mw, gXpMchPl1Mw, gXpMchPl2Mw, gXpPp0Policy, gXpPp1Policy);
+		SYSLOG("xepm", "G4 power applied (profile=%d): msr=%u/%u mW mch=%u/%u mW pp0=%d pp1=%d",
+		       gXpProfile, gXpMsrPl1Mw, gXpMsrPl2Mw, gXpMchPl1Mw, gXpMchPl2Mw, gXpPp0Policy, gXpPp1Policy);
 	}
 }
 
@@ -393,6 +411,7 @@ static int xpSysctlEpp(struct sysctl_oid *oidp, void *arg1, int arg2, struct sys
 	if (val < -1 || val > 255)
 		return EINVAL;
 	gXpEpp = val;
+	__atomic_store_n(&gXpProfile, static_cast<int>(XEPM::kProfileCustom), __ATOMIC_RELEASE);
 	xpPublishState();
 	return 0;
 }
@@ -406,6 +425,8 @@ static int xpSysctlPl1(struct sysctl_oid *oidp, void *arg1, int arg2, struct sys
 	if (val < static_cast<int>(XEPM::kRaplPl1MinMw) || val > static_cast<int>(XEPM::kRaplPl1MaxMw))
 		return EINVAL;
 	gXpPl1UserSet = true;
+	gXpTargetPl1Mw = val;
+	__atomic_store_n(&gXpProfile, static_cast<int>(XEPM::kProfileCustom), __ATOMIC_RELEASE);
 	return xpApplyPowerLimit(val, -1);
 }
 
@@ -418,6 +439,8 @@ static int xpSysctlPl2(struct sysctl_oid *oidp, void *arg1, int arg2, struct sys
 	if (val < static_cast<int>(XEPM::kRaplPl2MinMw) || val > static_cast<int>(XEPM::kRaplPl2MaxMw))
 		return EINVAL;
 	gXpPl1UserSet = true;
+	gXpTargetPl2Mw = val;
+	__atomic_store_n(&gXpProfile, static_cast<int>(XEPM::kProfileCustom), __ATOMIC_RELEASE);
 	return xpApplyPowerLimit(-1, val);
 }
 
@@ -433,6 +456,11 @@ static int xpSysctlPolicy(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
 	if (!xpWrmsrSafe(msr, static_cast<uint64_t>(val)))
 		return ENOTSUP;
 	gXpPolicyUserSet = true;
+	if (msr == XEPM::kMsrPp1Policy)
+		gXpTargetPp1Policy = val;
+	else
+		gXpTargetPp0Policy = val;
+	__atomic_store_n(&gXpProfile, static_cast<int>(XEPM::kProfileCustom), __ATOMIC_RELEASE);
 	xpRefreshRapl();
 	return 0;
 }
@@ -445,6 +473,7 @@ static int xpSysctlGpuMinMhz(struct sysctl_oid *, void *, int, struct sysctl_req
 	if (!XEPM::isValidGpuMinMhz(val))
 		return EINVAL;
 	__atomic_store_n(&gXpGpuMinMhz, val, __ATOMIC_RELEASE);
+	__atomic_store_n(&gXpProfile, static_cast<int>(XEPM::kProfileCustom), __ATOMIC_RELEASE);
 	SYSLOG("xepm", "gpu_min_mhz updated to %d MHz", val);
 	return 0;
 }
@@ -457,7 +486,37 @@ static int xpSysctlGpuMaxMhz(struct sysctl_oid *, void *, int, struct sysctl_req
 	if (!XEPM::isValidGpuMinMhz(val))
 		return EINVAL;
 	__atomic_store_n(&gXpGpuMaxMhz, val, __ATOMIC_RELEASE);
+	__atomic_store_n(&gXpProfile, static_cast<int>(XEPM::kProfileCustom), __ATOMIC_RELEASE);
 	SYSLOG("xepm", "gpu_max_mhz updated to %d MHz", val);
+	return 0;
+}
+
+static int xpSysctlProfile(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+	int val = __atomic_load_n(&gXpProfile, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(nullptr, &val, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (!XEPM::isValidPowerProfile(val))
+		return EINVAL;
+	const auto spec = XEPM::resolvePowerProfile(val, gXpTdpMw);
+	gXpEpp = spec.epp;
+	__atomic_store_n(&gXpGpuMinMhz, spec.gpuMinMhz, __ATOMIC_RELEASE);
+	__atomic_store_n(&gXpGpuMaxMhz, spec.gpuMaxMhz, __ATOMIC_RELEASE);
+	gXpPl1UserSet = (val != XEPM::kProfileBalanced);
+	gXpTargetPl1Mw = spec.pl1Mw;
+	gXpPolicyUserSet = (val != XEPM::kProfileBalanced);
+	gXpTargetPp0Policy = spec.pp0Policy;
+	gXpTargetPp1Policy = spec.pp1Policy;
+	if (gXpRaplUnitShift) {
+		(void)xpApplyPowerLimit(spec.pl1Mw, -1);
+		(void)xpWrmsrSafe(XEPM::kMsrPp0Policy, static_cast<uint64_t>(spec.pp0Policy));
+		(void)xpWrmsrSafe(XEPM::kMsrPp1Policy, static_cast<uint64_t>(spec.pp1Policy));
+		xpRefreshRapl();
+	}
+	__atomic_store_n(&gXpProfile, val, __ATOMIC_RELEASE);
+	xpPublishState();
+	SYSLOG("xepm", "profile=%d applied (pl1=%d mW pp0=%d pp1=%d epp=%d gpu=%d..%d MHz)",
+	       val, spec.pl1Mw, spec.pp0Policy, spec.pp1Policy, spec.epp, spec.gpuMinMhz, spec.gpuMaxMhz);
 	return 0;
 }
 
@@ -643,6 +702,7 @@ SYSCTL_PROC(_debug_xepm, OID_AUTO, pp0_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 SYSCTL_PROC(_debug_xepm, OID_AUTO, pp1_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, XEPM::kMsrPp1Policy, xpSysctlPolicy, "I", "iGPU PP1 power plane priority (0..31)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, gpu_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlGpuMinMhz, "I", "HostRPS active GT floor in MHz (0=stock, 100..1250)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, gpu_max_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlGpuMaxMhz, "I", "HostRPS active GT ceiling in MHz (0=stock RP0, 100..1250)");
+SYSCTL_PROC(_debug_xepm, OID_AUTO, profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlProfile, "I", "Atomic power profile (0=balanced, 1=perf, 2=quiet, 3=gpu, -1=custom)");
 SYSCTL_PROC(_debug_xepm, OID_AUTO, fence_kick, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xpSysctlFenceKick, "I", "IOAccelFenceMachine missed flush-notify recheck (0=off, 1=on)");
 SYSCTL_INT(_debug_xepm, OID_AUTO, fence_misses, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpFenceMisses, 0, "Flush-notify interrupts with unchanged stamp cache");
 SYSCTL_INT(_debug_xepm, OID_AUTO, fence_kicks, CTLFLAG_RD | CTLFLAG_LOCKED, &gXpFenceKicks, 0, "Delayed 200us stamp rechecks that kicked IOAccelFenceMachine");
@@ -770,6 +830,7 @@ void xePmInstall(KernelPatcher &patcher) {
 		sysctl_register_oid(&sysctl__debug_xepm_pp1_policy);
 		sysctl_register_oid(&sysctl__debug_xepm_gpu_min_mhz);
 		sysctl_register_oid(&sysctl__debug_xepm_gpu_max_mhz);
+		sysctl_register_oid(&sysctl__debug_xepm_profile);
 		sysctl_register_oid(&sysctl__debug_xepm_fence_kick);
 		sysctl_register_oid(&sysctl__debug_xepm_fence_misses);
 		sysctl_register_oid(&sysctl__debug_xepm_fence_kicks);
