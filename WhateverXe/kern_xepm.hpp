@@ -49,7 +49,8 @@ constexpr uint32_t kMchbarPageOffset      = 0x5000;
 constexpr uint32_t kMchbarInPageOff       = 0x9A0;
 
 constexpr uint32_t kRaplPl1MinMw     = 8000;  // 8 W safety floor
-constexpr uint32_t kRaplPl1MaxMw     = 28000; // 28 W Tiger Lake-U cTDP-up ceiling
+constexpr uint32_t kRaplPl1MaxMw     = 35000; // raised from 28 W: Performance/GpuFocus may sustain PL1 at the PL2 ceiling on the known 28 W SKU (see resolvePowerProfile)
+constexpr uint32_t kRaplPl1SafeMw    = 28000; // fallback PL1 ceiling when package TDP is unknown
 constexpr uint32_t kRaplPl2MinMw     = 12000; // 12 W safety floor
 constexpr uint32_t kRaplPl2MaxMw     = 35000; // 35 W Tiger Lake-U burst ceiling
 
@@ -529,8 +530,16 @@ inline PowerProfileSpec resolvePowerProfile(int id, uint32_t tdpMw) {
 	default:
 		break;
 	}
-	if (tdpMw >= kRaplPl1MinMw && tdpMw <= kRaplPl1MaxMw && spec.pl1Mw > static_cast<int>(tdpMw))
-		spec.pl1Mw = static_cast<int>(tdpMw);
+	// PL1 ceiling: unknown TDP falls back to the safe 28 W bound; a known
+	// TDP caps PL1 — except Performance/GpuFocus on the known 28 W SKU,
+	// which may sustain PL1 at the raised 35 W ceiling (lower SKUs keep
+	// respect-TDP; hardware PROCHOT/PL4 still bound the result).
+	const uint32_t pl1Ceiling = (tdpMw >= kRaplPl1MinMw && tdpMw <= kRaplPl1MaxMw)
+		? (((id == kProfilePerformance || id == kProfileGpuFocus) && tdpMw == 28000U)
+			? kRaplPl1MaxMw : tdpMw)
+		: kRaplPl1SafeMw;
+	if (spec.pl1Mw > static_cast<int>(pl1Ceiling))
+		spec.pl1Mw = static_cast<int>(pl1Ceiling);
 	if (spec.pl1Mw < static_cast<int>(kRaplPl1MinMw))
 		spec.pl1Mw = static_cast<int>(kRaplPl1MinMw);
 	if (spec.pl1Mw > static_cast<int>(kRaplPl1MaxMw))
