@@ -20,6 +20,7 @@
 #include "kern_xelp_call_target.hpp"
 #include "kern_tgl_vdenc.hpp"
 #include "kern_tgl_hang_wake_fix.hpp"
+#include "kern_display13_coherency.hpp"
 #include "kern_xelp_native_placement.hpp"
 #include <Headers/kern_disasm.hpp>
 #include <Headers/kern_crypto.hpp>
@@ -159,6 +160,7 @@ extern "C" __attribute__((naked,used)) void tglHangPreStopBridge() {
 }
 static bool tglHangPreStopReady=false;
 static void (*tglHangPreStopNativeWake)(void *,bool,unsigned) {};
+static void tglCoherencyApplyBar(void *owner); // #321: defined near wrapTGLCSBInit
 static uint32_t tglHangPreStopState;
 static TGLHangPreStop::Capture tglHangPreStopCapture{};
 static bool tglSameTailEnabled;
@@ -16234,6 +16236,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
  }
  tglHost.startingOwner=nullptr;
 	tglObserveAccelerator(that, 2, true, result, reinterpret_cast<uintptr_t>(provider));
+	if (result) tglCoherencyApplyBar(that); // #321: donor PAT/MOCS are programmed by now
 	tglRecordStartOrder(6,that,9,0,0,result);
 	SYSLOG("igfx", "TGL accelerator start returned %d", result);
 	if(result && callbackXE->adlnDetected && checkKernelArgument("-wex-adln-kernel-ctx"))adlnRunKernelContextTrial(that);
@@ -17076,6 +17079,54 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
  tglCSB12Enabled=ok;patcher.clearError();return ok;
 }
 
+// #321: Display13 PAT/MOCS scanout coherency (ported from upstream
+// kern_display13_coherency.hpp). Donor PAT2..7=WB with MOCS2..7 hardcoded
+// LE_3_WB traps scanout writes in LLC while DE reads DRAM non-coherently.
+// Verified live on 9A78: PAT=[3,0,3,3,3,3,3,3],
+// GLOBAL_MOCS[0..7]=[0x51,0x50,0x57,0x17,0x77,0x37,0x5b,0x1b].
+// Applied at streamer init, wake, and after GPU reset (the registers do
+// not survive GT reset). Opt out with -wex-no-coherency.
+static uint32_t tglCoherencyApplies;
+static bool tglCoherencyQualified;
+struct TGLCoherencyIO {
+ TGLCSBIO &io;
+ uint32_t read(uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(io.bar+reg); }
+ void write(uint32_t reg,uint32_t v) { *reinterpret_cast<volatile uint32_t *>(io.bar+reg)=v; }
+};
+static void tglCoherencyPublish(const Display13Coherency::Result &r) {
+ tglCoherencyQualified=r.qualified;
+ if (r.qualified && (r.patWrites || r.mocsWrites)) ++tglCoherencyApplies;
+ auto root=IORegistryEntry::getRegistryRoot();
+ root->setProperty("TGLCoherencyQualified",tglCoherencyQualified);
+ root->setProperty("TGLCoherencyApplies",tglCoherencyApplies,32);
+}
+static void tglCoherencyApply(TGLCSBIO &io) {
+ if (checkKernelArgument("-wex-no-coherency")) return;
+ io.acquire();
+ TGLCoherencyIO cio{io};
+ tglCoherencyPublish(Display13Coherency::apply(cio));
+}
+// Boot-time application from wrapTGLAcceleratorStart: streamer Init routes
+// can be installed after the donor already created its streamers (and in
+// GuC mode they were gated off entirely), missing the first programming.
+// At accelerator-start return the donor has programmed PAT/MOCS and the
+// owner BAR (owner+0x1240, same derivation as TGLCSBIO) is valid; forcewake
+// via the native counted SafeForceWake, guarded like tglHangPreStopWake.
+struct TGLCoherencyBarIO {
+ volatile uint8_t *bar;
+ uint32_t read(uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(bar+reg); }
+ void write(uint32_t reg,uint32_t v) { *reinterpret_cast<volatile uint32_t *>(bar+reg)=v; }
+};
+static void tglCoherencyApplyBar(void *owner) {
+ if (checkKernelArgument("-wex-no-coherency") || !owner || !tglHangPreStopNativeWake) return;
+ auto bar=*reinterpret_cast<volatile uint8_t **>(static_cast<uint8_t *>(owner)+0x1240);
+ if (!bar) return;
+ TGLCoherencyBarIO cio{bar};
+ tglHangPreStopNativeWake(owner,true,7);
+ const auto r=Display13Coherency::apply(cio);
+ tglHangPreStopNativeWake(owner,false,7);
+ tglCoherencyPublish(r);
+}
 bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,unsigned engine) {
  const bool ok=FunctionCast(wrapTGLCSBInit,callbackXE->orgTGLCSBInit)(streamer,owner,loop,scheduler,engine);
  if (ok) {
@@ -17085,6 +17136,7 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
   TGLCSBIO io(streamer,0);auto &e=tglCSBEngines[io.engine];
   e.streamer=streamer;
   TGLCSB::prepareDeferredWake(e.state,io,*reinterpret_cast<uint32_t *>(io.streamer+0x1C04),e.hardwareReady);
+  tglCoherencyApply(io); // #321: donor PAT/MOCS are in place after init
  }
  return ok;
 }
@@ -17097,6 +17149,7 @@ void XE::wrapTGLCSBWake(void *streamer) {
  TGLCSBIO io(streamer,0);auto &e=tglCSBEngines[io.engine];
  e.streamer=streamer;
  TGLCSB::prepareDeferredWake(e.state,io,*reinterpret_cast<uint32_t *>(io.streamer+0x1C04),e.hardwareReady);
+ tglCoherencyApply(io); // #321: re-apply after wake (GT registers may have reset)
 }
 // #309: LNCFCMOCS0..31 (0xB020..0xB09C) L3 cache control table. A
 // render-domain reset leaves it holding invalid values and no donor code

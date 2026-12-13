@@ -81,4 +81,20 @@ assert '-wex-no-coherency' in xe, 'coherency opt-out boot-arg missing'
 assert '0x39A78' in xe and '0x3A292' in xe, \
     'init/wake donor offsets must qualify the GuC-mode routes'
 
+# Boot-time apply: streamer Init can predate route installation (and is
+# gated off in GuC mode), so coherency must also apply at accelerator
+# start, forcewake-guarded via the native SafeForceWake, BAR from owner.
+assert 'tglCoherencyApplyBar(that)' in xe, 'accelerator-start coherency apply missing'
+assert 'static void tglCoherencyApplyBar(void *owner);' in xe, 'forward declaration missing'
+assert 'owner+0x1240' in xe, 'owner BAR derivation missing'
+assert 'tglHangPreStopNativeWake(owner,true,7)' in xe, 'native forcewake bracket missing'
+
+# GuC-mode safety: TGLCSBIO must never call through the CSB12-populated
+# forcewake pointers when they are unset (installTGLCSB12 is gated off);
+# the native SafeForceWake fallback is the established pattern.
+assert 'else if (tglHangPreStopNativeWake) tglHangPreStopNativeWake(owner,true,7)' in xe, \
+    'acquire() must fall back to native SafeForceWake when CSB wake pointers are unset'
+assert 'else if (tglHangPreStopNativeWake) tglHangPreStopNativeWake(owner,false,7)' in xe, \
+    'destructor must fall back symmetrically (balanced acquire/release)'
+
 print('tgl_l3cc_restore: PASS')

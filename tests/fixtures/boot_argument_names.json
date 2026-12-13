@@ -164,5 +164,6 @@
   "-wex-no-hdmi-audio": [],
   "-wex-hdmi-edid-fallback": [],
   "-wex-diag": [],
-  "-wex-no-l3cc": []
+  "-wex-no-l3cc": [],
+  "-wex-no-coherency": []
 }
