@@ -158,6 +158,7 @@ extern "C" __attribute__((naked,used)) void tglHangPreStopBridge() {
  asm volatile("movl %r14d, %ecx\nmovq %r15, %r8\njmp _tglHangPreStopWake\n");
 }
 static bool tglHangPreStopReady=false;
+static void (*tglHangPreStopNativeWake)(void *,bool,unsigned) {};
 static uint32_t tglHangPreStopState;
 static TGLHangPreStop::Capture tglHangPreStopCapture{};
 static bool tglSameTailEnabled;
@@ -13713,6 +13714,9 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
               !memcmp(reinterpret_cast<void *>(address+0x569be),stop,sizeof(stop));
              const int64_t delta=reinterpret_cast<int64_t>(tglHangPreStopBridge)-static_cast<int64_t>(address+0x5699c);
              ok=ok && delta>=INT32_MIN && delta<=INT32_MAX;
+             if(ok)tglHangPreStopNativeWake=reinterpret_cast<void (*)(void *,bool,unsigned)>(
+              patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator13SafeForceWakeEbj",address,size));
+             ok=ok && tglHangPreStopNativeWake;
              if(ok) {
               uint8_t call[5] {0xe8};const auto relative=static_cast<int32_t>(delta);memcpy(call+1,&relative,4);
               patcher.clearError();patcher.routeBlock(address+0x56997,call,sizeof(call));
@@ -17463,7 +17467,9 @@ static void tglRPCSPowerObserve(void *owner,uint64_t context,uint64_t ordinal,un
 
 extern "C" void tglHangPreStopWake(void *owner,bool enable,unsigned domains,unsigned engine,void *scheduler) {
  // Call the protected, counted native wake exactly once, before observing.
- tglCSBForceWake[0](owner,enable,domains);
+ // Under GuC scheduler 3 (-xeguc-modo3), tglCSBForceWake[0] is unset; fall back to native SafeForceWake.
+ if(tglCSBForceWake[0])tglCSBForceWake[0](owner,enable,domains);
+ else if(tglHangPreStopNativeWake)tglHangPreStopNativeWake(owner,enable,domains);
  if(!tglHangPreStopReady || !enable || domains!=7 || engine || owner!=tglHost.owner || !tglVM.nofault)return;
  auto base=tglHostBase();if(!base)return;
  uint32_t empty=0;

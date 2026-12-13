@@ -12,7 +12,7 @@ provider = (root / 'AppleIntelTGLCompat/AppleIntelTGLCompat.cpp').read_text()
 start = (root / 'WhateverXe/kern_start.cpp').read_text()
 assert 'PE_parse_boot_arg' not in provider and 'checkKernelArgument' not in provider
 # Guard the public namespace across every reader, including plugin arrays.
-external = {'-igfxdvmt', 'gfxrst', '-allow3d', '-disablegfxfirmware'}
+external = {'-igfxdvmt', 'gfxrst', '-allow3d', '-disablegfxfirmware', '-xeguc-modo3'}
 used = set()
 for directory in ['WhateverXe', 'AppleIntelTGLCompat']:
     for path in (root / directory).iterdir():
