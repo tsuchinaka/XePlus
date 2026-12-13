@@ -10,6 +10,18 @@ A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7` base, rele
 
 [CHANGELOG](CHANGELOG.md)
 
+## Status (2026-12-13)
+
+Live on the HP 240 G8 (TGL-U B0, Tahoe 26.7.3) with XeGuC modo3 and the XePlus-Graphics `mtlcompute` payload:
+
+- **GPU resets no longer degrade the session:** the LNCFCMOCS L3CC table is recorded pre-reset and restored post-reset (#309), including an independent `processGPUReset` route for GuC modes (the CSB12 installer is host-scheduler-gated).
+- **Scanout coherency (#321):** PAT2..7 → WT/UC and WB MOCS2..7 → `LE_0_PAGETABLE`, applied at streamer init/wake/reset and accelerator start (opt-out `-wex-no-coherency`); donor values verified live (PAT `[3,0,3,3,3,3,3,3]`, GLOBAL_MOCS matching upstream ADL-U observations).
+- **Power:** `PG_ENABLE` programmed at boot (`-xeguc-pg`, `0x1E`) lifting the GT clock ceiling ~100 MHz under load; Performance/GpuFocus may sustain PL1 at 35 W on the known 28 W SKU (lower/unknown TDPs keep safe ceilings); Liquid Glass active-frame floors (650/800 MHz) in the Performance/GpuFocus profiles.
+- **Metal device naming:** in-memory patch of the MTL driver's hardcoded `TGL`/`Unknown` strings to per-GPU family/product — the signed bundle on disk is untouched.
+- **GuC-mode hardening:** native SafeForceWake capture with a CSB forcewake null-guard fallback, B0 workarounds unlocked under GuC, `GraphicsSchedulerSelect=3` publication under `-xeguc-modo3`.
+- **Panel:** post-S3 eDP backlight PWM period/ctl auto-restore in the register-write hook.
+- Tests: **246 CPU tests pass** (`python3 tools/test.py`).
+
 ## What's different from upstream
 
 All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless opted in:
