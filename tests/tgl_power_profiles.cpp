@@ -23,7 +23,8 @@ int main() {
 	assert(perf.pl1Mw == 28000);
 	assert(perf.pp0Policy == 8 && perf.pp1Policy == 28);
 	assert(perf.epp == 64);
-	assert(perf.gpuMaxMhz == 0);
+	assert(perf.gpuMinMhz == 650 && perf.gpuMaxMhz == 0);
+	assert(XEPM::isValidGpuMinMhz(perf.gpuMinMhz));
 
 	const auto quiet = XEPM::resolvePowerProfile(XEPM::kProfileQuiet, 28000U);
 	assert(quiet.pl1Mw == 15000);
@@ -36,7 +37,8 @@ int main() {
 	assert(gpu.pl1Mw == 28000);
 	assert(gpu.pp0Policy == 2 && gpu.pp1Policy == 31);
 	assert(gpu.epp == 160);
-	assert(gpu.gpuMaxMhz == 0);
+	assert(gpu.gpuMinMhz == 800 && gpu.gpuMaxMhz == 0);
+	assert(XEPM::isValidGpuMinMhz(gpu.gpuMinMhz));
 
 	// Respect lower package nominal TDP (e.g. 15 W SKU): never exceed package TDP.
 	const auto clamped = XEPM::resolvePowerProfile(XEPM::kProfilePerformance, 15000U);
