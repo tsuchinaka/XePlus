@@ -9,6 +9,7 @@
 #include "kern_xe_data_access.hpp"
 #include "kern_xepm.hpp"
 #include "kern_backlight_profile.hpp"
+#include "kern_metal_name.hpp"
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_iokit.hpp>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -37,6 +38,7 @@ static const char *surfacePath[] { "/System/Library/Extensions/IOSurface.kext/Co
 static KernelPatcher::KextInfo surface { "com.apple.iokit.IOSurface",surfacePath,arrsize(surfacePath),{true},{},KernelPatcher::KextInfo::Unloaded };
 void XeHost::init() {
  callbackHost=this;
+ XeMetalName::init();
  // Copy the firmware tables while the boot firmware still owns them. This
  // performs no GPU initialization; native admission remains image-triggered.
  lilu.onPatcherLoadForce([](void *u,KernelPatcher &){static_cast<XeHost *>(u)->captureFirmware();},this);
@@ -80,6 +82,11 @@ void XeHost::processKernel(KernelPatcher &patcher) {
    static_cast<uint32_t>(profile.gt),active};
   gpu->setProperty("WhateverXeDeviceSelection",selection,sizeof(selection));
   if(!gpu->getProperty("model"))if(const auto name=XELP::model(profile))gpu->setProperty("model",const_cast<char *>(name),strlen(name)+1);
+  if(active && XeMetalName::configure(profile)) {
+   if(const auto fam=XELP::metalFamily(profile))gpu->setProperty("XePlusMetalFamily",const_cast<char *>(fam),strlen(fam)+1);
+   if(const auto prod=XELP::metalProduct(profile))gpu->setProperty("XePlusMetalProduct",const_cast<char *>(prod),strlen(prod)+1);
+   gpu->setProperty("XePlusMetalPatchRegErr",XeMetalName::registrationError(),32);
+  }
  }
  // Capture the unmodified firmware/GT state before admitting a new backend.
  if(!active && (profile.family==XELP::Family::AlderLakeS ||

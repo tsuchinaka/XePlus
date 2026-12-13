@@ -68,6 +68,14 @@ inline const char *model(const Profile &p) {
     auto entry=deviceEntry(p.identity);if(!entry)entry=deviceEntry(p.effectiveIdentity);
     return entry ? entry->model : nullptr;
 }
+inline const char *metalFamily(const Profile &p) {
+    auto entry=deviceEntry(p.identity);if(!entry)entry=deviceEntry(p.effectiveIdentity);
+    return entry ? entry->metalFamily : nullptr;
+}
+inline const char *metalProduct(const Profile &p) {
+    auto entry=deviceEntry(p.identity);if(!entry)entry=deviceEntry(p.effectiveIdentity);
+    return entry ? entry->metalProduct : nullptr;
+}
 constexpr uint32_t PortCount=9,PortMask=(1U<<PortCount)-1,PipeCount=3;
 // A validated native association. The adapter validates transport-specific
 // record contents before construction; the core does not infer HDMI or DP.

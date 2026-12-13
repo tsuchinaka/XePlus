@@ -13,6 +13,10 @@ int main() {
   assert(p.identity==pci && p.effectiveIdentity==pci && !p.overridden());
   assert(p.family==entry.family && p.display==entry.display && p.gt==entry.backend);
   assert(!strcmp(model(p),entry.model));
+  assert(entry.metalFamily && strlen(entry.metalFamily)>=1 && strlen(entry.metalFamily)<=3);
+  assert(entry.metalProduct && strlen(entry.metalProduct)>=1 && strlen(entry.metalProduct)<=7);
+  assert(!strcmp(metalFamily(p),entry.metalFamily));
+  assert(!strcmp(metalProduct(p),entry.metalProduct));
   assert(p.admitted()==(entry.backend!=GT::Unknown));
   implemented+=p.admitted();
   const uint32_t value=entry.device;
@@ -37,7 +41,7 @@ int main() {
  for(uint32_t bad:{0U,0xFFFFU,0x808646D2U,0x1234U})
   assert(!select(0x9A498086,0,true,&bad,4).admitted());
  auto p=select(0x46A68086,0,true,&id,4);assert(!p.admitted() && !p.displayAdmitted() && p.family==Family::AlderLakeP);
- assert(!strcmp(model(p),"Intel Iris Xe Graphics")); // Physical ADL-P never becomes an ADL-N render backend.
+ assert(!strcmp(model(p),"Intel Iris Xe Graphics G7")); // Physical ADL-P never becomes an ADL-N render backend.
  auto q=p;q.effectiveIdentity=0x46D18086;assert(!same(p,q));
  ProbeConfig c;c.profile=p;c.combo=c.comboBackend=3;assert(!c.valid());
  id=0x9A49;p=select(0x46A68086,12,true,&id,4);
