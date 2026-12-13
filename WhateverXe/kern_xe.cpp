@@ -21833,9 +21833,26 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 	    callbackXE->firmwarePorts.panel.valid && callbackXE->firmwarePorts.panel.pwmPresent) {
 		auto ctl = static_cast<uint8_t *>(callbackXE->tglObservationController);
 		if (ctl && access && *reinterpret_cast<void **>(ctl + 0xC40) == access) {
+			static uint32_t savedPeriod = 0;
+			static uint32_t savedCtl = 0;
+			const auto read = FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead);
+			const auto write = FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite);
 			const uint32_t targetPeriod = *reinterpret_cast<uint32_t *>(ctl + 0xE60);
+			uint32_t curPeriod = read(access, 0xC8254);
+			if (curPeriod != ~0U && curPeriod >= 100U && curPeriod <= 0x100000U) {
+				savedPeriod = curPeriod;
+				const uint32_t curCtl = read(access, 0xC8250);
+				if (curCtl != ~0U && (curCtl & 0x80000000U)) savedCtl = curCtl;
+			} else if (curPeriod == 0U && value > 0U && savedPeriod >= 100U) {
+				// Post-S3 wake: PCH reset SBLC_PWM_FREQ (0xC8254) to 0; restore the
+				// cached live period and PWM enable bit so the eDP backlight recovers.
+				write(access, 0xC8254, savedPeriod);
+				const uint32_t curCtl = read(access, 0xC8250);
+				if (curCtl != ~0U && !(curCtl & 0x80000000U))
+					write(access, 0xC8250, (savedCtl ? savedCtl : 0x80000000U) | 0x80000000U);
+				curPeriod = savedPeriod;
+			}
 			if (targetPeriod >= 100U && targetPeriod <= 0x100000U && value <= targetPeriod) {
-				const uint32_t curPeriod = FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead)(access, 0xC8254);
 				if (curPeriod != ~0U && curPeriod >= 100U && curPeriod <= 0x100000U && curPeriod != targetPeriod) {
 					uint64_t scaled = value ? (uint64_t(value) * curPeriod + targetPeriod / 2U) / targetPeriod : 0;
 					if (scaled > curPeriod) scaled = curPeriod;
