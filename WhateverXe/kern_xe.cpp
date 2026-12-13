@@ -12531,7 +12531,8 @@ static inline bool tglAllow3DRequested() {
 }
 
 static inline bool tglHostSchedRequested() {
-	return checkKernelArgument("-disablegfxfirmware") || !checkKernelArgument("-wex-guc");
+	return checkKernelArgument("-disablegfxfirmware") ||
+	       (!checkKernelArgument("-wex-guc") && !checkKernelArgument("-xeguc-modo3"));
 }
 
 __attribute__((noinline)) static void tglInstallAutoBootArgPatches(
@@ -13495,7 +13496,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// notification selection, packet lengths and the preceding CS stall.
 			const bool tahoeTrialScope=!adlnDetected && checkKernelArgument("-disablegfxfirmware") &&
 				(XELP::kernelOS(version)==XELP::OS::Tahoe);
-			const bool tglG4B0Workarounds=!adlnDetected && tglHostSchedRequested() &&
+			const bool tglG4B0Workarounds=!adlnDetected &&
 				(XELP::kernelOS(version)==XELP::OS::Sequoia || XELP::kernelOS(version)==XELP::OS::Tahoe) &&
 				XELP::isTGLB0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden());
 			const bool completionCacheRequested=tahoeTrialScope && !(tglTahoeDisabledTrials&1);
@@ -16174,6 +16175,20 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 		}
 		that->setProperty("Development",copy);copy->release();
 		pci->setProperty("N97NativeStartAllowed",true);
+	}
+	if (!callbackXE->adlnDetected && !checkKernelArgument("-disablegfxfirmware")) {
+		auto dev=OSDynamicCast(OSDictionary,that->getProperty("Development"));
+		auto copy=dev ? OSDictionary::withDictionary(dev) : nullptr;
+		const bool modo3=checkKernelArgument("-xeguc-modo3");
+		auto num=OSNumber::withNumber(modo3?3ULL:4ULL,32);
+		const char *state="NoDevelopment";
+		if (copy && num) {
+			copy->setObject("GraphicsSchedulerSelect",num);
+			that->setProperty("Development",copy);
+			state=modo3?"Requested3":"Requested";
+		}
+		OSSafeReleaseNULL(num);OSSafeReleaseNULL(copy);
+		IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4",state);
 	}
 	// The current kernel personality uses 0x1080040, rejected by AppleGVA before
 	// AVD_CreateAVDAccelerator. The paired TGL VA donor returns 0x1080080.
