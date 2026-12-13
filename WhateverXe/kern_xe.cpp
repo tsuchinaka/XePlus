@@ -13137,6 +13137,29 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			const bool ok = patcher.routeMultiple(index, &request, 1, address, size);
 			SYSLOG("igfx", "TGL accelerator start route=%d", ok);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGAcceleratorStartRouted", ok);
+			// #309/#321 in GuC modes: installTGLCSB12 (init/wake/reset/process
+			// routes) only runs under tglHostSchedRequested(), so route the
+			// streamer wrappers independently when the host-scheduler path
+			// is absent. The reset wrapper records the healthy L3CC table
+			// before the native reset, restores it afterwards, and reapplies
+			// PAT/MOCS coherency; init/wake apply coherency as donor values
+			// land. Donor offsets match the CSB12 routes table.
+			if (!tglHostSchedRequested()) {
+				KernelPatcher::RouteRequest l3ccRoutes[] {
+				 {"__ZN26IGHardwareCommandStreamer54initEP22IOGraphicsAccelerator2P10IOWorkLoopP12IGScheduler510IGHwCsType",wrapTGLCSBInit,orgTGLCSBInit},
+				 {"__ZN26IGHardwareCommandStreamer511resetOnWakeEv",wrapTGLCSBWake,orgTGLCSBWake},
+				 {"__ZN26IGHardwareCommandStreamer515processGPUResetEv",wrapTGLCSBReset,orgTGLCSBReset}
+				};
+				const uint32_t l3ccOffsets[] {0x39A78,0x3A292,0x3A396};
+				bool l3ccOK=size>0x3CC84;
+				for (unsigned i=0;i<arrsize(l3ccRoutes) && l3ccOK;++i)
+				 l3ccOK=patcher.solveSymbol<mach_vm_address_t>(index,l3ccRoutes[i].symbol,address,size)==address+l3ccOffsets[i];
+				patcher.clearError();
+				l3ccOK=l3ccOK && patcher.routeMultiple(index,l3ccRoutes,arrsize(l3ccRoutes),address,size);
+				patcher.clearError();
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLL3CCResetRouted",l3ccOK);
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLCoherencyRouted",l3ccOK);
+			}
 			// Check native helper bytes BEFORE existing GuC diagnostic routes.
 			// PRM Vol2c part1 pp121-124: valid + force even for empty ring restore.
 			const uint8_t cpsAllocHead[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x41,0x89,0xce,0x41,0x89,0xd7,0x49,0x89,0xf4};
@@ -17075,13 +17098,56 @@ void XE::wrapTGLCSBWake(void *streamer) {
  e.streamer=streamer;
  TGLCSB::prepareDeferredWake(e.state,io,*reinterpret_cast<uint32_t *>(io.streamer+0x1C04),e.hardwareReady);
 }
+// #309: LNCFCMOCS0..31 (0xB020..0xB09C) L3 cache control table. A
+// render-domain reset leaves it holding invalid values and no donor code
+// reprograms it (Linux i915/xe reprograms L3CC on every render reset);
+// afterwards every compute context restore stalls 100-600 ms until reboot.
+// Record the table on the first healthy RCS CSB event (or, in GuC modes
+// where the CSB12 routes are not installed, inside wrapTGLCSBReset before
+// the native reset while the values are still healthy) and write it back
+// in wrapTGLCSBReset after the native GDRST + register restore, before
+// CSB processing resumes. Opt out with -wex-no-l3cc. The CCS EMR (0x1A0B4) from
+// the upstream report is not restored: 9A78 G4 has no CCS engine.
+static uint32_t tglL3CC[32];
+static bool tglL3CCRecorded;
+static uint32_t tglL3CCRestores;
+static int tglL3CCEnabled=-1;
+static bool tglL3CCOn() {
+ if (tglL3CCEnabled<0) tglL3CCEnabled=checkKernelArgument("-wex-no-l3cc")?0:1;
+ return tglL3CCEnabled;
+}
+static void tglL3CCRecord(TGLCSBIO &io) {
+ if (!tglL3CCOn() || tglL3CCRecorded) return;
+ io.acquire();
+ uint32_t v[32];
+ for (unsigned i=0;i<32;++i) {
+  v[i]=*reinterpret_cast<volatile uint32_t *>(io.bar+0xB020+4*i);
+  if (v[i]==UINT32_MAX) return; // not awake yet: try again on a later event
+ }
+ memcpy(tglL3CC,v,sizeof(v));tglL3CCRecorded=true;
+ auto root=IORegistryEntry::getRegistryRoot();
+ root->setProperty("TGLL3CCRecorded",true);
+ root->setProperty("TGLL3CCTable",v,sizeof(v));
+}
+static void tglL3CCRestore(void *streamer) {
+ if (!tglL3CCOn() || !tglL3CCRecorded) return;
+ TGLCSBIO io(streamer,0);io.acquire();
+ for (unsigned i=0;i<32;++i)
+  *reinterpret_cast<volatile uint32_t *>(io.bar+0xB020+4*i)=tglL3CC[i];
+ ++tglL3CCRestores;
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLL3CCRestores",tglL3CCRestores,32);
+}
 void XE::wrapTGLCSBReset(void *streamer) {
+ if (!tglL3CCRecorded) { TGLCSBIO io(streamer,0);tglL3CCRecord(io); }
  tglCSBInitialize(streamer);
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
+ tglL3CCRestore(streamer);
+ { TGLCSBIO io(streamer,0);tglCoherencyApply(io); } // #321: PAT/MOCS reset with GT
 }
 void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
  if (!TGLCSB::shouldProcessCSB(engine.hardwareReady)) return;
+ if (io.engine==0) tglL3CCRecord(io); // RCS: first healthy event records #309 table
  if (engine.streamer!=streamer ||
   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)!=engine.state.head)
   PANIC("igfx","CSB12 native/software head mismatch e=%u",io.engine);
