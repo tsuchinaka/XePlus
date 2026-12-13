@@ -16901,8 +16901,17 @@ struct TGLCSBIO {
    tglHost.barSize<0x1000000 || pointerReg>tglHost.barSize-4 || modeReg>tglHost.barSize-4 || entryReg>tglHost.barSize-0x80)
    PANIC("igfx","CSB12 invalid engine/MMIO layout e=%u ptr=%x entries=%x",engine,pointerReg,entryReg);
  }
- ~TGLCSBIO() { if (awake) tglCSBForceWake[wakeVariant](owner,false,7); }
- void acquire() { if (!awake) {tglCSBForceWake[wakeVariant](owner,true,7);awake=true;} }
+ ~TGLCSBIO() { if (!awake) return;
+  if (tglCSBForceWake[wakeVariant]) tglCSBForceWake[wakeVariant](owner,false,7);
+  else if (tglHangPreStopNativeWake) tglHangPreStopNativeWake(owner,false,7); }
+ void acquire() { if (!awake) {
+  // GuC modes never run installTGLCSB12, leaving tglCSBForceWake unset;
+  // fall back to the native counted SafeForceWake (tglHangPreStopWake
+  // pattern). If both are unset the MMIO reads below fail safe
+  // (all-ones) and callers' qualification checks no-op.
+  if (tglCSBForceWake[wakeVariant]) tglCSBForceWake[wakeVariant](owner,true,7);
+  else if (tglHangPreStopNativeWake) tglHangPreStopNativeWake(owner,true,7);
+  awake=true; } }
  uint32_t readTail() {
   if (!mmioTail) return sampledTail=*reinterpret_cast<volatile uint32_t *>(hwsp+0xBC);
   acquire();return sampledTail=*reinterpret_cast<volatile uint32_t *>(bar+pointerReg)&15;
