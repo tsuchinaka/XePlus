@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.0.3
+
+Update XePlus to 0.0.3 and keep XePlus-Graphics at 0.0.1.
+
+### Fixed
+
+- Decode Tiger Lake RP1/RPe efficient base frequency from `GEN10_FREQ_INFO_REC` (`0x145EF0[15:8]`) with `GEN6_RP_STATE_CAP` fallback, reporting the real hardware base clock (`350 MHz` on `9A78` instead of `400 MHz`).
+- Expand the Tiger Lake indirect-context workaround batch to 12 masked `MI_LOAD_REGISTER_IMM` entries matching Linux `i915` / `xe` Gen12 RCS workarounds (`0x7018`, `0x7300`, `0x5584`, `0x2580`, `0x2248`, `0xE48C`, `0xE4F4` bit 8, `0x2050`, `0x20EC` bit 1, `0xE18C`).
+- Preserve effective RCS priority accounting on `IGScheduler5` priority rebind timeouts (`TGLPriorityBindingReady`, `#319`, informed by upstream WhateverXe).
+- Redirect the unbalanced `gatherKeyRingData(CCS0)` ForceWake tail to the clean epilogue on qualified Tiger Lake binaries (`TGLHangWakeFixReady`, `#298`, informed by upstream WhateverXe), preventing ForceWake domain-4 underflow after GPU resets.
+- Mirror `wrapTGLCSBInit` deferred wake ordering in `wrapTGLCSBWake` (`#299`) while preserving conservative CSB pointer reset masking.
+- Set HDEF PCI config `TCSEL=7` (`0x44[2:0]`) before `AppleHDAController` reset (`#296`), fixing Intel Tiger Lake HDMI codec 2 enumeration.
+- Scale backlight PWM duty writes (`0xC8258`) to the live hardware period (`0xC8254`) when it differs from the controller target (`#325`), fixing cold-boot brightness caps without altering period registers.
+- Add surface-state no-AUX fast path in `wrapTGLSurfaceAux` (`#301`) for qualified Tiger Lake GT2/G4 targets.
+- Admit VCS2-only Tiger Lake GT1 SKUs (`media mask 0x04`, `#317`) in `decodeSmallGT` while preserving desktop Alder Lake-S VCS0 requirements.
+
+### Added
+
+- Opt-in `-wex-tgl-no-posh` (`#267`, ported from NootedGreen / WhateverXe): clears the POSH flag before safe-image restore and sanitizes `CTX_CTRL` / `POSH_LRCA` with exact donor-byte qualification (`TGLNoPOSHReady` / `TGLNoPOSHLive`), addressing intermittent RCS idle-with-pending-stamps hangs (`sig 801`) on Big Sur through Tahoe.
+- Opt-in `-wex-vbt-conflict-first` (`#326`): keeps the first DDI record on duplicate non-identical VBT entries instead of discarding the entire VBT.
+- Read-only `DERRMR` (`0x44050`) capture in `tglExecutionRegs` hang snapshots (`#320`).
+
 ## 0.0.2
 
 Update XePlus to 0.0.2 and keep XePlus-Graphics at 0.0.1.

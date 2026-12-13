@@ -11,6 +11,10 @@ int main() {
     uint32_t f[]={1,0x3f,0,0,0xe00fa};GTResources r;
     assert(decodeMobileGT(f,r) && r.dss==6 && r.nativeSubslices==12 && r.eus==96 && r.l3Banks==8 && r.urbKiB==512);
     assert(!decodeSmallGT(f,r));
+    // #317: VCS2-only GT1 fuses (0x9138/913C/9134/9118/9140 = 1/1/0/0xF0/0xE00FB)
+    // decode the same GT1 resources; engine selection stays with the caller.
+    { uint32_t f2[]={1,1,0,0xF0,0xe00fb}; SmallGTResources sr;
+      assert(decodeSmallGT(f2,sr) && sr.dss==1 && sr.eus==16 && sr.l3Banks==4); }
     // Same 4 DSS, 64 EU and 6 banks. Only the video fuse changes.
     for (uint32_t video : {1U,4U,5U}) {
         const uint32_t media[] {1,15,0,0xc0,0xe00ffU ^ video};

@@ -20,6 +20,15 @@ constexpr uint32_t kRegAudPinEldCpVld  = 0x650C0U;
 constexpr uint32_t kRegAudFreqCntrl    = 0x65900U;
 constexpr uint32_t kRegAudChickenBit   = 0x65F10U;
 
+// HDEF PCI config register 0x44 (TCSEL) bits 2:0 = Traffic Class Select (7 = TC7,
+// matching AppleGFXHDA; fixes codec 2 garbage ID enumeration on TGL, issue #296).
+constexpr uint8_t  kPciRegTcsel        = 0x44U;
+constexpr uint8_t  kTcselMask          = 0x07U;
+
+constexpr uint8_t patchTcsel(uint8_t current) {
+	return static_cast<uint8_t>((current & ~kTcselMask) | kTcselMask);
+}
+
 // HDEF PCI config register 0x48 (CGCTL) bit 6 = MISCBDCGE.
 constexpr uint8_t  kPciRegCgctl        = 0x48U;
 constexpr uint32_t kCgctlMiscBdcge     = 1U << 6;

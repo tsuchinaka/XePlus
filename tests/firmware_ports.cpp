@@ -67,6 +67,17 @@ int main(int argc,char **argv){
   auto b=table({p});auto q=parse(b.data(),b.size(),Family::TigerLake);assert(!q.tglDPCandidates(0x18));
  }
  assert(r.tglDPCandidates(0x18)==0x10);
+ // Conflicting duplicate DDI records (issue #326 shape: HDMI-B + DP-B both
+ // map to DDI 1): default parse rejects the table, first-wins keeps the
+ // first record per DDI and still admits the valid LFP facts.
+ {
+  auto dup=table({{0x1806,10,3,0x40,0xc0,0},{0x60d2,1,2,0,0xc0,0},{0x60d6,7,4,0x10,0xc0,3}});
+  auto rejected=parse(dup.data(),dup.size(),Family::TigerLake);
+  assert(rejected.status==Status::Conflict && !rejected.valid());
+  auto first=parse(dup.data(),dup.size(),Family::TigerLake,nullptr,true);
+  assert(first.valid() && first.conflicts==1 && (first.present&1U) && (first.present&(1U<<1)) &&
+         first.port[1].type==0x60d2 && first.port[1].ddc==2);
+ }
  auto shared=r;shared.present|=8;shared.port[3]={0x68c6,9,0,0x50};
  assert(!shared.tglDPCandidates(0x18));
  auto adl=table({{0x60d2,10,1},{0x60d2,7,2},{0x60d2,14,3}});

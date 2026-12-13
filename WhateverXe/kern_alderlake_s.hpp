@@ -16,7 +16,7 @@ inline bool identity(uint32_t pci,uint32_t revision) {return revision<=255 && XE
 struct GT : XELP::SmallGTResources {
     static bool decode(uint32_t pci,uint32_t revision,const uint32_t *fuses,GT &out) {
         out={};
-        return identity(pci,revision) && XELP::decodeSmallGT(fuses,out);
+        return identity(pci,revision) && XELP::decodeSmallGT(fuses,out,false);
     }
 };
 static_assert(sizeof(GT)==6*sizeof(uint32_t),"Preserve GT resource layout");

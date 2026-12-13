@@ -20,7 +20,10 @@ code=r'''
 #include "kern_alderlake_s.hpp"
 #include "firmware_panel_fixture.hpp"
 bool auditEnabled=false;
-bool checkKernelArgument(const char *arg){assert(!strcmp(arg,"-wex-dsi-audit"));return auditEnabled;}
+bool checkKernelArgument(const char *arg){
+ if(!strcmp(arg,"-wex-vbt-conflict-first"))return false;
+ assert(!strcmp(arg,"-wex-dsi-audit"));return auditEnabled;
+}
 #define OSDynamicCast(type,ptr) (ptr)
 constexpr unsigned kIODirectionIn=1,kIOMapReadOnly=2;
 struct OSData {
@@ -45,6 +48,7 @@ struct IOPCIDevice {unsigned reads=0,publications=0;uint32_t asls=0;uint64_t id=
  void setProperty(const char*,uint32_t,unsigned){++publications;}void setProperty(const char*,const void*,unsigned){++publications;}
  void setProperty(const char *key,OSData *d){++publications;properties[key]=*d;}
 };
+namespace TGLHDMIAudio {inline void configure(IOPCIDevice *,const XELP::Profile &){}}
 struct XE {XELP::Profile xeProfile;XELP::VBT::Ports firmwarePorts;uint64_t firmwareOwnerID=0;XELP::Family firmwareFamily{};
  void xelpReadFirmware(IOPCIDevice*);void captureFirmware(IOPCIDevice*,const XELP::Profile&);};
 BODY

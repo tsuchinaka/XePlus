@@ -228,7 +228,7 @@ int main() {
 	}
 	// 9. Gen12 HostRPS active GT frequency floor (debug.xepm.gpu_min_mhz)
 	{
-		// RPn = 2 (100 MHz), RP1 = 8 (400 MHz), RP0 = 25 (1250 MHz) -> caps = 0x00020819
+		// RPn = 2 (100 MHz), STATE_CAP byte1 = 8 (legacy field, not RPe on Gen12), RP0 = 25 (1250 MHz) -> caps = 0x00020819
 		constexpr uint32_t kCaps = (2U << 16) | (8U << 8) | 25U;
 		// Stock behavior when minMhz == 0
 		assert(XEPM::applyGpuMinMhzFloor(4U, 0U, kCaps, 0) == ((4U * 3U) << 23));

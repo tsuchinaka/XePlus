@@ -3,7 +3,7 @@
 
 Oracle is the TGL PRM Vol4 shape: 48 EU, 3 DSS, 6 native subslices, 6 L3 banks
 (2880 KiB L3 cache at 480 KiB/bank, 384 KiB URB) and hardware GEN6_RP_STATE_CAP
-(0x145998) RP0/RPn MHz bounds. A failed readout must not turn that into zero
+(0x145998) RP0/RPn MHz bounds plus GEN10_FREQ_INFO_REC (0x145ef0) RPe. A failed readout must not turn that into zero
 banks, and the framebuffer must keep advertising platform 9A490000, which is
 the ID lighting this panel. This does not compile a pixel shader or execute IGC;
 TGLURBBankTopologyReady, TGLG4L3CacheSizeReady and TGLG4FreqCapsReady are the
@@ -27,7 +27,7 @@ assert "TGLG4L3CacheSizeReady" in SOURCE
 assert "TGLG4FreqCapsReady" in SOURCE
 assert "tglGT2Detected && !g4URB" in SOURCE
 assert "g4URB ? urbReplaceG4" in SOURCE
-assert "XELP::decodeRPCaps(io.read(0x145998), tglG4RPCaps)" in SOURCE
+assert "XELP::decodeRPCaps(io.read(0x145998), io.read(0x145EF0), tglG4RPCaps)" in SOURCE
 assert "XELP::isTGLB0Silicon(xeProfile.identity,xeProfile.revision,xeProfile.overridden())" in SOURCE
 assert "TGLG4B0WorkaroundsReady" in SOURCE
 assert "TGLGSYNC::needsInitialize(" in SOURCE
@@ -69,10 +69,16 @@ int main() {
  assert(XELP::tglFramebufferPlatformID(XELP::GT::ADLSSmall) == 0x9A490000u);
  assert(XELP::identify(0x9A788086u, 3).gt == XELP::GT::TGLG4);
 
- // Verify GEN6_RP_STATE_CAP decoding against live 9A78 hardware value (0x00020819).
+ // Verify RP decoding against live 9A78 hardware: STATE_CAP 0x00020819 gives
+ // RPn/RP0, GEN10_FREQ_INFO_REC 0x19000700 bits[15:8]=7 gives RPe 350 MHz
+ // (the STATE_CAP byte alone would misreport 400 MHz).
  XELP::RPCaps rp{};
- assert(XELP::decodeRPCaps(0x00020819u, rp));
- assert(rp.minMHz == 100 && rp.baseMHz == 400 && rp.maxMHz == 1250 && rp.raw == 0x00020819u);
+ assert(XELP::decodeRPCaps(0x00020819u, 0x19000700u, rp));
+ assert(rp.minMHz == 100 && rp.baseMHz == 350 && rp.maxMHz == 1250 && rp.raw == 0x00020819u);
+ // Missing/out-of-range freqInfo keeps the legacy STATE_CAP byte fallback.
+ assert(XELP::decodeRPCaps(0x00020819u, rp) && rp.baseMHz == 400);
+ assert(XELP::decodeRPCaps(0x00020819u, 0xFFFFFFFFu, rp) && rp.baseMHz == 400);
+ assert(XELP::decodeRPCaps(0x00020819u, 0x0000FF00u, rp) && rp.baseMHz == 400);
  assert(XELP::decodeRPCaps(0x00020019u, rp) && rp.minMHz == 100 && rp.baseMHz == 0 && rp.maxMHz == 1250);
  for (uint32_t bad : {0u, UINT32_MAX, 0x00000819u, 0x001A0819u, 0x00020856u, 0x00040219u, 0x00021A19u})
   assert(!XELP::decodeRPCaps(bad, rp));

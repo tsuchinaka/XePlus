@@ -24,16 +24,28 @@ static_assert(G4Caps::l3Banks != 8, "G4 must not inherit the donor 8-bank URB la
 struct RPCaps {
     uint32_t minMHz {}, baseMHz {}, maxMHz {}, raw {};
 };
-// Gen12 GEN6_RP_STATE_CAP (0x145998): RP0[7:0], RP1[15:8], RPn[23:16] in 50 MHz
-// policy units (Linux v6.12 intel_rps.c; same bounds as tglHostRPSEncode).
-inline bool decodeRPCaps(uint32_t raw, RPCaps &out) {
+// Gen12 GEN6_RP_STATE_CAP (0x145998): RP0[7:0], RPn[23:16] in 50 MHz policy
+// units. The efficient/base point does NOT come from this register on Gen10+:
+// Linux takes it from GEN10_FREQ_INFO_REC (0x145ef0) bits [15:8]. On 9A78 the
+// STATE_CAP byte reads 8 (400 MHz published by older builds) while hardware
+// reports 350 MHz (0x145ef0 = 0x19000700, i915 gt_RP1_freq_mhz=350). A missing
+// or out-of-range freqInfo falls back to the STATE_CAP byte for legacy callers.
+inline bool decodeRPCaps(uint32_t raw, uint32_t freqInfo, RPCaps &out) {
     out = {};
     if (raw == UINT32_MAX) return false;
-    const uint32_t hi = raw & 0xFFU, base = (raw >> 8) & 0xFFU, lo = (raw >> 16) & 0xFFU;
+    const uint32_t hi = raw & 0xFFU, lo = (raw >> 16) & 0xFFU;
     if (!lo || lo > hi || hi > 85) return false;
+    uint32_t base = (raw >> 8) & 0xFFU;
+    if (freqInfo != UINT32_MAX) {
+        const uint32_t eff = (freqInfo >> 8) & 0xFFU;
+        if (eff >= lo && eff <= hi) base = eff;
+    }
     if (base && (base < lo || base > hi)) return false;
     out = {lo * 50U, base * 50U, hi * 50U, raw};
     return true;
+}
+inline bool decodeRPCaps(uint32_t raw, RPCaps &out) {
+    return decodeRPCaps(raw, UINT32_MAX, out);
 }
 
 // Gen12 SSEU: one slice, up to two DSS in these small GT SKUs, one disable
@@ -53,13 +65,16 @@ inline bool smallGTResources(uint32_t slice, uint32_t dss, uint32_t euDisable,
 }
 
 // TGL GT1 and ADL/RPL-S use the same Gen12 fuse fields. VCS2 is optional;
-// both require VCS0 and VECS0. Product admission is the caller's policy.
-inline bool decodeSmallGT(const uint32_t *fuses, SmallGTResources &out) {
+// VECS0 is required, and at least one video engine (VCS0 and/or VCS2) must
+// be fused. VCS2-only GT1 SKUs (media mask 0x04, e.g. some 9A68) decode the
+// same resources; engine selection stays with primaryMobileVideoEngine().
+inline bool decodeSmallGT(const uint32_t *fuses, SmallGTResources &out, bool allowVCS2Only = true) {
     out={};
     if(!fuses)return false;
     for(unsigned i=0;i<5;++i)if(fuses[i]==UINT32_MAX)return false;
     const auto video=(~fuses[4])&0xFF,enhance=((~fuses[4])>>16)&0xF;
-    if((video!=1 && video!=5) || enhance!=1)return false;
+    const bool videoOK = (video==1 || video==5 || (allowVCS2Only && video==4));
+    if(!videoOK || enhance!=1)return false;
     return smallGTResources(fuses[0]&0xFF,fuses[1]&0x3F,
                            fuses[2]&0xFF,fuses[3]&0xFF,out);
 }

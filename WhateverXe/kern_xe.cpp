@@ -19,6 +19,7 @@
 #include "kern_xelp_os.hpp"
 #include "kern_xelp_call_target.hpp"
 #include "kern_tgl_vdenc.hpp"
+#include "kern_tgl_hang_wake_fix.hpp"
 #include "kern_xelp_native_placement.hpp"
 #include <Headers/kern_disasm.hpp>
 #include <Headers/kern_crypto.hpp>
@@ -104,6 +105,7 @@ void endTGLBootMode(void *path) {
 #include "kern_donor.hpp"
 #include "kern_tgl_csb.hpp"
 #include "kern_tgl_context_cache.hpp"
+#include "kern_tgl_noposh.hpp"
 #include "kern_tgl_gsync.hpp"
 #include "kern_tgl_progress.hpp"
 #include "kern_tgl_rpcs.hpp"
@@ -122,6 +124,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
 #include "kern_tgl_push_wait.hpp"
+#include "kern_tgl_priority_binding.hpp"
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_aux_call.hpp"
@@ -677,7 +680,18 @@ static bool tglCPSPrepare(void *owner) {
  // complete TGL timer value after every context restore; no read/modify/write.
  // r160: Wa_1606931601, masked EU early-read disable. Existing multicast
  // steering is retained; this adds no CPU MMIO write or synchronization wait.
- const uint32_t batch[] {0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000,0x05000000};
+ // r161: remaining Gen12 context workarounds Linux applies on Tiger Lake
+ // (gen12_ctx_workarounds_init + rcs_engine_wa_init + xe register-save-restore),
+ // verified live on 9A78: Wa_1806527549 HIZ bit13, Wa_1606376872 TDC load-balance
+ // bit6, WM_CHICKEN2 depth-stall bit5, GPGPU preempt thread-group level bits2:1,
+ // POSH busy FF/DOP clock-gate disable bit11 (GEN9_CTX_PREEMPT_REG),
+ // Wa_14010229206 TDL push bit9, Wa_1409804808 push-const bit8 folded into E4F4,
+ // Wa_1607297627/1607030317/1607186500 RING_PSMI_CTL (0x2050 bits 12,7),
+ // Wa_14010826681/1606700617/22010271021 CS_DEBUG_MODE1 (0x20EC bit 1), and
+ // Wa_1406941453 SAMPLER_MODE (0xE18C bits 15,0).
+ // Every entry uses the masked-write encoding (mask in bits31:16), so
+ // driver-owned bits in the same registers are preserved.
+ const uint32_t batch[] {0,0x11000017,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x41004100,0x7018,0x20002000,0x7300,0x00400040,0x5584,0x00200020,0x2580,0x00060002,0x2248,0x08000800,0xE48C,0x02000200,0x2050,0x10801080,0x20EC,0x00020002,0xE18C,0x80018001,0x05000000};
  bzero(cpu,extent);memcpy(cpu,batch,sizeof(batch));
  if(tglContextCacheEnabled)TGLContextCache::batch(cpu);
  // Publish CPU writes before first GPU use, independent of LLC policy.
@@ -713,9 +727,42 @@ static bool tglCPSRestorePointer(void *context,uintptr_t caller) {
  __atomic_fetch_add(&tglCPSCounts[15],1,__ATOMIC_RELAXED);
  return true;
 }
+// -wex-tgl-no-posh (kern_tgl_noposh.hpp). Enabled only after every native
+// site below was qualified; the flag is cleared before the native copy so the
+// POCS image is never restored, then each successful copy (initWithOptions
+// AND beginReset) gets the non-POSH CTX_CTRL and a zero POSH_LRCA.
+bool tglNoPOSHEnabled {};
+uint32_t tglNoPOSHCounts[TGLNoPOSH::Slots] {};
+static void tglNoPOSHAfterRestore(void *context,bool initCaller) {
+ auto c=static_cast<uint8_t *>(context);
+ if(!c || c[TGLNoPOSH::EngineOffset]!=0 || (c[TGLNoPOSH::FlagsOffset]&TGLNoPOSH::POSHFlag))return;
+ auto buffer=*reinterpret_cast<uint8_t **>(c+0x98);
+ if(!buffer || !tglCPSCPUAddress)return;
+ auto image=reinterpret_cast<uint8_t *(*)(void *)>(tglCPSCPUAddress)(buffer);
+ const auto result=TGLNoPOSH::sanitize(image,*reinterpret_cast<uint64_t *>(buffer+0x20));
+ if(result&TGLNoPOSH::Mismatch) {__atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::LayoutMismatch],1,__ATOMIC_RELAXED);return;}
+ if(result&TGLNoPOSH::ZeroedLRCA)__atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::LRCAZeroed],1,__ATOMIC_RELAXED);
+ if(result&TGLNoPOSH::ClearedControl)__atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::ControlCleared],1,__ATOMIC_RELAXED);
+ // Same publication rule as tglCPSRestorePointer: lines 0x1000 and 0x10C0.
+ asm volatile("clflush (%0)"::"r"(image+TGLNoPOSH::ControlOffset):"memory");
+ asm volatile("clflush (%0)"::"r"(image+TGLNoPOSH::LRCAOffset):"memory");
+ asm volatile("mfence":::"memory");
+ __atomic_fetch_add(&tglNoPOSHCounts[initCaller?TGLNoPOSH::InitSanitized:TGLNoPOSH::ResetSanitized],1,__ATOMIC_RELAXED);
+}
 bool tglCPSRestore(void *context) {
  const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+ const bool noPOSH=__atomic_load_n(&tglNoPOSHEnabled,__ATOMIC_ACQUIRE) && context &&
+  static_cast<uint8_t *>(context)[TGLNoPOSH::EngineOffset]==0;
+ if(noPOSH) {
+  __atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::Calls],1,__ATOMIC_RELAXED);
+  if(TGLNoPOSH::clearFlag(static_cast<uint8_t *>(context)))
+   __atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::FlagCleared],1,__ATOMIC_RELAXED);
+ }
  const bool result=FunctionCast(tglCPSRestore,tglCPSRestoreOriginal)(context);
+ if(noPOSH) {
+  if(result)tglNoPOSHAfterRestore(context,caller==tglCPSRestoreCaller);
+  else __atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::RestoreFalse],1,__ATOMIC_RELAXED);
+ }
  if(result && caller==tglCPSRestoreCaller)adlnCaptureOwnedGolden(context);
  return result && tglCPSRestorePointer(context,caller) &&
   (caller!=tglCPSRestoreCaller || tglAlderLakeNGoldenRestore(context));
@@ -725,6 +772,43 @@ bool tglCPSSerialize(void *,void *,OSSerialize *serializer) {
  for(unsigned i=0;i<17;++i)out[i+1]=__atomic_load_n(&tglCPSCounts[i],__ATOMIC_RELAXED);
  auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
+}
+// TGLNoPOSHLive: revision 1, enabled, then TGLNoPOSH::Count slots.
+bool tglNoPOSHSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[2+TGLNoPOSH::Slots] {1,__atomic_load_n(&tglNoPOSHEnabled,__ATOMIC_RELAXED)?1U:0U};
+ for(unsigned i=0;i<TGLNoPOSH::Slots;++i)out[2+i]=__atomic_load_n(&tglNoPOSHCounts[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+// Exact donor sites the no-POSH contract depends on. Read-only qualification;
+// the only code change is the existing restoreFromSafeImage route.
+static __attribute__((noinline)) bool tglQualifyNoPOSH(mach_vm_address_t address,size_t size) {
+ static const uint8_t allocate[] {0x41,0xF6,0x45,0x6E,0x10,0x74,0x2C};               // 0x7BB13 POCS allocation
+ static const uint8_t clone[] {0x41,0xF6,0x45,0x6E,0x10,0x0F,0x85,0xE7,0x00,0x00,0x00,  // 0x7C15E clone branch
+  0xB8,0xEF,0xFF,0xEF,0xFF,0x41,0x23,0x87,0x0C,0x10,0x00,0x00,0x0D,0x00,0x00,0x10,0x00};
+ static const uint8_t restore[] {0x41,0xF6,0x44,0x24,0x6E,0x10,0x74,0x31};           // 0x7C421 POCS copy
+ static const uint8_t reset[] {0xE8,0x74,0xFA,0xFF,0xFF};                            // 0x7C919 beginReset call
+ static const uint8_t batch[] {0x31,0xC9,0x83,0xE0,0x10,0x48,0xC1,0xE0,0x10};       // 0x4301F BB_START bit 20
+ static const uint8_t params[] {0,0,0x1C,0,0,0,0,0,0,0,0,0};                          // 0xB09A4, 0xB0BC0
+ if(size<=0xC04A0+TGLNoPOSH::LRCARegisterOffset-0x1000+4)return false;
+ auto at=[address](uint32_t offset){return reinterpret_cast<const void *>(address+offset);};
+ uint32_t control=0,lrca=0;
+ memcpy(&control,at(0xC04A0+TGLNoPOSH::ControlRegisterOffset-0x1000),4);
+ memcpy(&lrca,at(0xC04A0+TGLNoPOSH::LRCARegisterOffset-0x1000),4);
+ return !memcmp(at(0x7BB13),allocate,sizeof(allocate)) && !memcmp(at(0x7C15E),clone,sizeof(clone)) &&
+  !memcmp(at(0x7C421),restore,sizeof(restore)) && !memcmp(at(0x7C919),reset,sizeof(reset)) &&
+  !memcmp(at(0x4301F),batch,sizeof(batch)) && !memcmp(at(0xB09A4),params,sizeof(params)) &&
+  !memcmp(at(0xB0BC0),params,sizeof(params)) &&
+  control==TGLNoPOSH::ControlRegister && lrca==TGLNoPOSH::LRCARegister;
+}
+static __attribute__((noinline)) void tglSetupNoPOSH(bool cpsOK,bool adlnDetected,mach_vm_address_t address,size_t size) {
+ if(!checkKernelArgument("-wex-tgl-no-posh"))return;
+ const bool noPOSH=cpsOK && !adlnDetected && tglQualifyNoPOSH(address,size);
+ __atomic_store_n(&tglNoPOSHEnabled,noPOSH,__ATOMIC_RELEASE);
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLNoPOSHReady",noPOSH);
+ if(auto live=OSSerializer::forTarget(nullptr,tglNoPOSHSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLNoPOSHLive",live);live->release();
+ }
 }
 // Constructor return is before scheduler submission. This covers fresh RCS
 // images and safe-image clones; beginReset later restores the qualified image.
@@ -2826,7 +2910,7 @@ static const uint32_t tglExecutionRegs[] {0x2030,0x2034,0x2038,0x203C,
  0x20B0,0x2110,0x2140,0x2168,0x2180,0x21C0,0x21C4,0x21C8,
  0x2234,0x2238,0x2244,0x20BC,0x2510,0x2514,0x2580,0xD84,
  0x229C,0x2424,0x2248,0x2084,0x2050,0x2270,0x2274,
- 0x21A8,0x21B0,0x18030,0x18034,0x18038,0x1803C,0x1806C,0x18234,0x18238};
+ 0x21A8,0x21B0,0x18030,0x18034,0x18038,0x1803C,0x1806C,0x18234,0x18238,0x44050};
 // Queue/global control only; never read live PREEMPTION_STATUS25AC, which
 // the PRM requires reading from the saved context image instead.
 struct TGLExecutionRecord { uint64_t q[64];uint32_t ready; };
@@ -4834,7 +4918,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
                 physicalGPU->setProperty("TGLGT2Qualified",tglGT2Ready);
                 physicalGPU->setProperty("TGLGT2Boot",&gt,sizeof(gt));
                 if (xeProfile.gt == XELP::GT::TGLG4) {
-                    tglG4RPCapsReady = XELP::decodeRPCaps(io.read(0x145998), tglG4RPCaps);
+                    tglG4RPCapsReady = XELP::decodeRPCaps(io.read(0x145998), io.read(0x145EF0), tglG4RPCaps);
                     if (tglG4RPCapsReady) {
                         uint32_t freqCaps[] {1, tglG4RPCaps.minMHz, tglG4RPCaps.baseMHz,
                             tglG4RPCaps.maxMHz, tglG4RPCaps.raw};
@@ -12163,6 +12247,30 @@ void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
     return result;
 }
 
+static bool installTGLHangWakeFix(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+    // Redirect IntelAccelerator::gatherKeyRingData(IGHwCsType) case 1 (CCS0)
+    // from the shared tail at 0x2E3D1 — which falls through to SafeForceWake(false, 4)
+    // without acquiring domain 4, underflowing accel+0x1298 from 0 to -1 and locking
+    // GT ForceWake ON (0% RC6) after any GPU reset — to the clean epilogue at 0x2E438,
+    // matching case 4 (VCS2).
+    if (!TGLHangWakeFix::verifyJumpTableInvariants() ||
+        size < TGLHangWakeFix::JumpTableOffset + TGLHangWakeFix::JumpTableBytes)
+        return false;
+    const auto fn = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN16IntelAccelerator17gatherKeyRingDataE10IGHwCsType", address, size);
+    patcher.clearError();
+    if (fn != address + TGLHangWakeFix::GatherKeyRingDataOffset ||
+        !TGLHangWakeFix::matchesDonorBytes(reinterpret_cast<const uint8_t *>(address), size))
+        return false;
+    auto *jt = reinterpret_cast<uint8_t *>(address + TGLHangWakeFix::JumpTableOffset);
+    // Only one byte differs. No multi-entry memcpy or transient table change.
+    const auto rc = patcher.routeBlock(reinterpret_cast<mach_vm_address_t>(jt + TGLHangWakeFix::ChangedByte),
+        TGLHangWakeFix::Replace + TGLHangWakeFix::ChangedByte, 1);
+    const bool ok = rc == 0 && patcher.getError() == KernelPatcher::Error::NoError &&
+        !memcmp(jt, TGLHangWakeFix::Replace, TGLHangWakeFix::JumpTableBytes);
+    patcher.clearError();
+    return ok;
+}
+
 static bool installTGLHeapDepthResolve(KernelPatcher &patcher, KernelPatcher::KextInfo *graphics, size_t index, mach_vm_address_t address, size_t size) {
     // ResourceInfoEntry owns the selected texture's Hi-Z offset, including
     // heap suballocations. Keep the native dirty tests, replay and resolver.
@@ -12577,6 +12685,38 @@ __attribute__((noinline)) static void tglInstallStabilityAndFencePatches(
 	}
 }
 
+namespace {
+TGLPriorityBinding::Targets tglPriorityBindingTargets {};
+void tglFinishPriorityBinding(void *context,unsigned requested) {
+    TGLPriorityBinding::finish(context,requested,tglPriorityBindingTargets);
+}
+bool installTGLPriorityBinding(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    using namespace TGLPriorityBinding;
+    if (!known(reinterpret_cast<const uint8_t *>(address),size)) return false;
+    const auto update=patcher.solveSymbol<mach_vm_address_t>(index,
+        "__ZN17IGHardwareContext19updateSchedPriorityEh",address,size);
+    const auto rebind=patcher.solveSymbol<mach_vm_address_t>(index,
+        "__ZN12IGScheduler56rebindEP17IGHardwareContexth",address,size);
+    const auto allocate=patcher.solveSymbol<mach_vm_address_t>(index,
+        "__ZN12IGScheduler517getNextStampIndexE10IGHwCsTypeh",address,size);
+    const auto unbind=patcher.solveSymbol<mach_vm_address_t>(index,
+        "__ZN12IGScheduler56unbindEP17IGHardwareContext",address,size);
+    const auto shared=patcher.solveSymbol<mach_vm_address_t>(index,
+        "__ZN12IGScheduler523updateSharedPrivateDataEP17IGHardwareContext",address,size);
+    const bool admitted=update==address+0x7cb10 && rebind==address+0x38a14 &&
+        allocate==address+0x38112 && unbind==address+0x38b46 && shared==address+0x39602;
+    patcher.clearError();
+    uint8_t after[Size];
+    if (!admitted || !makeTail(reinterpret_cast<uintptr_t>(tglFinishPriorityBinding),after)) return false;
+    tglPriorityBindingTargets={rebind,allocate,shared};
+    auto site=reinterpret_cast<uint8_t *>(address+Site);
+    patcher.routeBlock(address+Site,after,sizeof(after));
+    const bool ready=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,after,sizeof(after));
+    patcher.clearError();
+    return ready;
+}
+}
+
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
  // Framebuffer-only mode must never enter the donor accelerator probe.
@@ -12671,6 +12811,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				patcher.clearError();
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLAcceleratorSKUPatch", skuReady);
+			const bool priorityBindingReady=skuReady && installTGLPriorityBinding(patcher,index,address,size);
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLPriorityBindingReady",priorityBindingReady);
 			// r135: TGL B0 object-preemption topology corruption (Vol14 UP3 p53).
 			// One native immediate feeds both CS_DEBUG_MODE1 and CS_CHICKEN1.
 			// Keep its write mask and compute-preemption fields; clear only bit0.
@@ -13289,13 +13431,13 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// to cover Vol2a p1129's conditional state-cache redirect requirement.
 			// Keep packet count, scratch writes, ISP, notification and wait fields.
 			// This is a repair candidate; concurrent execution is not yet proven.
-			const uint32_t flushSites[] {0x84E5D,0x85406,0x51A20,0x51A3A};
-			const uint8_t flushFind[][10] {
+			static const uint32_t flushSites[] {0x84E5D,0x85406,0x51A20,0x51A3A};
+			static const uint8_t flushFind[][10] {
 				{0x48,0xB8,0x04,0x00,0x00,0x7A,0x21,0x50,0x10,0x40},
 				{0x48,0xB9,0x04,0x00,0x00,0x7A,0x21,0x50,0x10,0x40},
 				{0x48,0xBF,0x04,0x00,0x00,0x7A,0x21,0x52,0x10,0x40},
 				{0x48,0xBB,0x04,0x00,0x00,0x7A,0x98,0x44,0x10,0x00}};
-			const uint8_t flushReplace[][10] {
+			static const uint8_t flushReplace[][10] {
 				{0x48,0xB8,0x04,0x02,0x00,0x7A,0x21,0x70,0x10,0x40},
 				{0x48,0xB9,0x04,0x02,0x00,0x7A,0x21,0x70,0x10,0x40},
 				{0x48,0xBF,0x04,0x02,0x00,0x7A,0x21,0x72,0x10,0x50},
@@ -13405,6 +13547,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				cpsOK=patcher.routeMultiple(index,route,arrsize(route),address,size);
 			}
 			patcher.clearError();
+			tglSetupNoPOSH(cpsOK,adlnDetected,address,size);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLCPSColorPipeReady",cpsOK);
 			// Linux Gen12 Wa_18022495364: an INDIRECT_CTX cache invalidation,
 			// distinct from ring PIPE_CONTROL. Keep the per-context batch intact.
@@ -13579,6 +13722,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
              IORegistryEntry::getRegistryRoot()->setProperty("TGLHangPreStopReady",ok);
              IORegistryEntry::getRegistryRoot()->setProperty("TGLSubmitHistoryReady",ok && tglSameTailEnabled);
             }
+            const bool hangWakeOK=installTGLHangWakeFix(patcher,index,address,size);
+            IORegistryEntry::getRegistryRoot()->setProperty("TGLHangWakeFixReady",hangWakeOK);
 
 			// r123: the TGL caller loops reset -> extra stamp -> one-second wait
 			// while IOAccel holds its recovery locks. A stopped consumer fills its
@@ -14966,20 +15111,20 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
     // Keep the physical DDI in every port/power/display object. Only the
     // native Combo PLL indices are translated, under the firmware-route entry
     // guards below (physical 0/3/4 >> 1 gives PHY 0/1/2). The removed instructions are profiling counters.
-    const uint8_t adlsClockOnFind[]={0x48,0xff,0x05,0xbe,0x86,0x07,0x00,0x48,0x63,0x00,0x48,0x83,0xf8,0x03};
-    const uint8_t adlsClockOnReplace[]={0x48,0x63,0x00,0x48,0xd1,0xe8,0x90,0x48,0x83,0xf8,0x03,0x0f,0x1f,0x00};
-    const uint8_t adlsClockSelectCPLLFind[]={0x83,0xc8,0x10};
-    const uint8_t adlsClockSelectCPLLReplace[]={0x83,0xc8,0x20};
-    const uint8_t adlsClockSelectCFind[]={0x83,0xf9,0x02};
-    const uint8_t adlsClockSelectCReplace[]={0x83,0xf9,0x04};
-    const uint8_t adlsClockSelectFind[]={0x83,0xf9,0x01};
-    const uint8_t adlsClockSelectReplace[]={0x83,0xf9,0x03};
-    const uint8_t adlsClockOffFind[]={0x48,0xff,0x05,0xe9,0x79,0x07,0x00,0x48,0x8b,0x8b,0x48,0x05,0x00,0x00,0x4c,0x63,0x21,0x49,0x83,0xfc,0x03};
-    const uint8_t adlsClockOffReplace[]={0x48,0x8b,0x8b,0x48,0x05,0x00,0x00,0x4c,0x63,0x21,0x49,0xd1,0xec,0x90,0x49,0x83,0xfc,0x03,0x0f,0x1f,0x00};
+    static const uint8_t adlsClockOnFind[]={0x48,0xff,0x05,0xbe,0x86,0x07,0x00,0x48,0x63,0x00,0x48,0x83,0xf8,0x03};
+    static const uint8_t adlsClockOnReplace[]={0x48,0x63,0x00,0x48,0xd1,0xe8,0x90,0x48,0x83,0xf8,0x03,0x0f,0x1f,0x00};
+    static const uint8_t adlsClockSelectCPLLFind[]={0x83,0xc8,0x10};
+    static const uint8_t adlsClockSelectCPLLReplace[]={0x83,0xc8,0x20};
+    static const uint8_t adlsClockSelectCFind[]={0x83,0xf9,0x02};
+    static const uint8_t adlsClockSelectCReplace[]={0x83,0xf9,0x04};
+    static const uint8_t adlsClockSelectFind[]={0x83,0xf9,0x01};
+    static const uint8_t adlsClockSelectReplace[]={0x83,0xf9,0x03};
+    static const uint8_t adlsClockOffFind[]={0x48,0xff,0x05,0xe9,0x79,0x07,0x00,0x48,0x8b,0x8b,0x48,0x05,0x00,0x00,0x4c,0x63,0x21,0x49,0x83,0xfc,0x03};
+    static const uint8_t adlsClockOffReplace[]={0x48,0x8b,0x8b,0x48,0x05,0x00,0x00,0x4c,0x63,0x21,0x49,0xd1,0xec,0x90,0x49,0x83,0xfc,0x03,0x0f,0x1f,0x00};
     // ADL-S GMBUS uses pins 1,9..12. The wrapper admits VBT-wired
     // pins only; extend the donor's legacy range check before MMIO.
-    const uint8_t adlsClockBusFind[]={0x83,0x7d,0xcc,0x08,0x72,0x2a};
-    const uint8_t adlsClockBusReplace[]={0x83,0x7d,0xcc,0x0d,0x72,0x2a};
+    static const uint8_t adlsClockBusFind[]={0x83,0x7d,0xcc,0x08,0x72,0x2a};
+    static const uint8_t adlsClockBusReplace[]={0x83,0x7d,0xcc,0x0d,0x72,0x2a};
     const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
     const auto symbol="__ZN31AppleIntelFramebufferController12enableClocksEP14AppleIntelPortS1_P11ClockParams";
     const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);
@@ -16787,7 +16932,7 @@ void tglCSBInitialize(void *streamer,uint32_t flags=0) {
  engine.streamer=streamer;TGLCSB::initialize(engine.state,io);
  engine.modeAtInit=*reinterpret_cast<volatile uint32_t *>(io.bar+io.modeReg);
  *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=engine.state.head;
- engine.hardwareReady=true;++engine.resets;
+ __atomic_store_n(&engine.hardwareReady,true,__ATOMIC_RELEASE);++engine.resets;
 }
 
 bool tglCSBModeSerialize(void *,void *,OSSerialize *serializer) {
@@ -16902,21 +17047,28 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
   // storage here, but defer forcewake/MMIO until the first submission or the
   // native wake-reset entry point, where that hardware access is established.
   TGLCSBIO io(streamer,0);auto &e=tglCSBEngines[io.engine];
-  e.streamer=streamer;e.hardwareReady=false;
-  io.writeTail(TGLCSB::ResetIndex);
-  for (unsigned i=0;i<TGLCSB::Capacity;++i) io.writeEntry(i,TGLCSB::Sentinel);
-  io.flushEntriesAndTail();e.state.head=TGLCSB::ResetIndex;e.state.error=TGLCSB::Error::None;
-  *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=e.state.head;
+  e.streamer=streamer;
+  TGLCSB::prepareDeferredWake(e.state,io,*reinterpret_cast<uint32_t *>(io.streamer+0x1C04),e.hardwareReady);
  }
  return ok;
 }
-void XE::wrapTGLCSBWake(void *streamer) { tglCSBInitialize(streamer); }
+void XE::wrapTGLCSBWake(void *streamer) {
+ // IntelAccelerator::setPowerState(2) invokes resetCommandStreamersOnWake()
+ // BEFORE startGraphicsEngine() programs GFX_MODE bit 3 (12-entry CSB) and
+ // HWS_PGA. Defer MMIO CSB_PTR initialization until the first post-wake
+ // submission (after startGraphicsEngine()), mirroring wrapTGLCSBInit().
+ // Keep conservative pointerResetWrite (preserving bits 15:12) until A/B.
+ TGLCSBIO io(streamer,0);auto &e=tglCSBEngines[io.engine];
+ e.streamer=streamer;
+ TGLCSB::prepareDeferredWake(e.state,io,*reinterpret_cast<uint32_t *>(io.streamer+0x1C04),e.hardwareReady);
+}
 void XE::wrapTGLCSBReset(void *streamer) {
  tglCSBInitialize(streamer);
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
 }
 void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
+ if (!TGLCSB::shouldProcessCSB(engine.hardwareReady)) return;
  if (engine.streamer!=streamer ||
   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)!=engine.state.head)
   PANIC("igfx","CSB12 native/software head mismatch e=%u",io.engine);
@@ -17441,6 +17593,16 @@ void XE::wrapTGLHangRingDump(void *ring,void *registers) {
 }
 
 void XE::wrapTGLSurfaceAux(void *resource,void *entry,uint32_t *surface,uint32_t intent) {
+ // Native no-AUX fast path (donor 0x73FC2, byte-verified at install): when
+ // ResourceInfoEntry+0x91 bit1 is clear the native function only clears
+ // surface DW6 bits2:0 and returns. Reproduce that branch here so those
+ // resources skip the full AUX walk; every other case takes the native path.
+ if ((callbackXE->xeProfile.gt==XELP::GT::TGLGT2 || callbackXE->xeProfile.gt==XELP::GT::TGLG4) &&
+     entry && surface && !(static_cast<const uint8_t *>(entry)[0x91]&2U)) {
+  surface[6]&=~7U;
+  __atomic_fetch_add(&tglCCSAlignmentCounts[0],1,__ATOMIC_RELAXED);
+  return;
+ }
  FunctionCast(wrapTGLSurfaceAux,callbackXE->orgTGLSurfaceAux)(resource,entry,surface,intent);
  __atomic_fetch_add(&tglCCSAlignmentCounts[0],1,__ATOMIC_RELAXED);
  if ((surface[6]&7U)==5) __atomic_fetch_add(&tglCCSAlignmentCounts[1],1,__ATOMIC_RELAXED);
@@ -17718,7 +17880,7 @@ void XE::wrapTGLHostSubmit(void *streamer,uint32_t flags) {
  if (tglCSB12Enabled) {
   TGLCSBIO io(streamer,flags);auto &e=tglCSBEngines[io.engine];
   if (e.streamer!=streamer) PANIC("igfx","CSB12 submission before native init");
-  if (!e.hardwareReady) tglCSBInitialize(streamer,flags);
+  if (!__atomic_load_n(&e.hardwareReady,__ATOMIC_ACQUIRE)) tglCSBInitialize(streamer,flags);
   uint64_t nativeFlags;memcpy(&nativeFlags,io.owner+0x1190,sizeof(nativeFlags));
   // Gen12 RCS SQ/LOAD require render forcewake. Use the same refcounted API
   // as native submitExecList (3A878/3AA50), independently of flags40. The
@@ -21512,6 +21674,27 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 		reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(36,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
+	// Cold-boot PWM period mismatch (#325): BIOS leaves 0xC8254 at its own
+	// period while the driver computes duty against controller+0xE60. Scale
+	// duty to the live period instead of touching 0xC8250/0xC8254 (both
+	// tested alternatives black-screened or hung boot). Auto-bypasses once
+	// the periods match after sleep/wake.
+	if (callbackXE->tglActive && reg == 0xC8258 && callbackXE->orgTGLRegisterRead &&
+	    !callbackXE->adlsDisplaySelected && !callbackXE->display13FramebufferRequested &&
+	    callbackXE->firmwarePorts.panel.valid && callbackXE->firmwarePorts.panel.pwmPresent) {
+		auto ctl = static_cast<uint8_t *>(callbackXE->tglObservationController);
+		if (ctl && access && *reinterpret_cast<void **>(ctl + 0xC40) == access) {
+			const uint32_t targetPeriod = *reinterpret_cast<uint32_t *>(ctl + 0xE60);
+			if (targetPeriod >= 100U && targetPeriod <= 0x100000U && value <= targetPeriod) {
+				const uint32_t curPeriod = FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead)(access, 0xC8254);
+				if (curPeriod != ~0U && curPeriod >= 100U && curPeriod <= 0x100000U && curPeriod != targetPeriod) {
+					uint64_t scaled = value ? (uint64_t(value) * curPeriod + targetPeriod / 2U) / targetPeriod : 0;
+					if (scaled > curPeriod) scaled = curPeriod;
+					value = static_cast<uint32_t>(scaled);
+				}
+			}
+		}
+	}
 	FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, reg, value);
  // Sample PWM only at a native duty write while its caller owns power.
  // IORegistry reads consume this receipt; they never touch live MMIO.

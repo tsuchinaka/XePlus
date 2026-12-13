@@ -202,6 +202,26 @@ void initialize(State &state, IO &io) {
 	state.error = Error::None;
 }
 
+// Mirror initial streamer construction on wake: clear CPU HWSP tail/entries and
+// software/native head to ResetIndex (11) and mark hardwareReady=false WITHOUT
+// touching ForceWake or MMIO before startGraphicsEngine() programs GFX_MODE
+// bit 3 (12-entry CSB mode) and HWS_PGA.
+template<class IO>
+void prepareDeferredWake(State &state, IO &io, uint32_t &nativeHead, bool &hardwareReady) {
+	__atomic_store_n(&hardwareReady, false, __ATOMIC_RELEASE);
+	io.writeTail(ResetIndex);
+	for (uint32_t i = 0; i < Capacity; ++i)
+		io.writeEntry(i, Sentinel);
+	io.flushEntriesAndTail();
+	state.head = ResetIndex;
+	state.error = Error::None;
+	nativeHead = ResetIndex;
+}
+
+inline bool shouldProcessCSB(const bool &hardwareReady) {
+	return __atomic_load_n(&hardwareReady, __ATOMIC_ACQUIRE);
+}
+
 // IO readEntry is one aligned 64-bit HWSP load. nowNs is monotonic; delayUs(1)
 // must not sleep while an interrupt lock is held. Both a time limit and a poll
 // limit bound retry; this is at most ten 1us delays, not a wall-clock guarantee.

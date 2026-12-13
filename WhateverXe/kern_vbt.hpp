@@ -26,7 +26,7 @@ struct Port {
 };
 struct Ports {
     Status status {Status::Missing};
-    uint32_t version {},bytes {},present {},unmapped {},ambiguous {};
+    uint32_t version {},bytes {},present {},unmapped {},ambiguous {},conflicts {};
     uint32_t checksum {};
     struct Panel {
         bool valid {},lowSwing {},hobl {};
@@ -214,7 +214,7 @@ inline uint32_t ddi(Family family,uint32_t dvo) {
     }
     return PortCount;
 }
-inline Ports parse(const void *data,size_t length,Family family,const uint8_t *identity=nullptr) {
+inline Ports parse(const void *data,size_t length,Family family,const uint8_t *identity=nullptr,bool conflictFirst=false) {
     Ports r;
     if(!data || !length)return r;
     if(displayAdapter(family)==DisplayAdapter::Unknown){r.status=Status::Platform;return r;}
@@ -262,6 +262,10 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
             // Identical wire records carry no competing ownership. Preserve
             // every byte (including the native handle) when deciding equality.
             if(!memcmp(records[d],c,stride))continue;
+            // Some OEM tables carry two different records for one secondary
+            // DDI (e.g. HDMI-B and DP-B on DDI1). Rejecting the whole table
+            // discards valid LFP facts; first-wins keeps them (opt-in).
+            if(conflictFirst){++r.conflicts;continue;}
             r.status=Status::Conflict;return r;
         }
         records[d]=c;if((type&0x1004)==0x1004)panelHandle=u16(c);

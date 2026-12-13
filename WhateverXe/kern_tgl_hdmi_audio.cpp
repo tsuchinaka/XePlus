@@ -285,6 +285,11 @@ static IOReturn wrapResetAudioController(void *self, bool arg1, bool arg2) {
 		if (pg3Powered(pwr2)) {
 			repairFreqAndPinBuf(base, gResetRec[3], gResetRec[4], gResetRec[5]);
 			if (hdef) {
+				// Issue #296: set HDEF TCSEL (PCI cfg 0x44 bits 2:0) = 7 before
+				// AppleHDAController reset so codec 2 enumerates cleanly.
+				const uint8_t tcsel = hdef->configRead8(kPciRegTcsel);
+				if (tcsel != 0xFFU && (tcsel & kTcselMask) != kTcselMask)
+					hdef->configWrite8(kPciRegTcsel, patchTcsel(tcsel));
 				savedCgctl = hdef->configRead32(kPciRegCgctl);
 				if (savedCgctl != 0xFFFFFFFFU && (savedCgctl & kCgctlMiscBdcge)) {
 					hdef->configWrite32(kPciRegCgctl, savedCgctl & ~kCgctlMiscBdcge);

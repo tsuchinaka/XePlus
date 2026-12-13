@@ -115,5 +115,11 @@ int main() {
 	assert(shouldStripCodecConfigId(0x10EC0236U, 0x80862812U));
 	assert(!shouldStripCodecConfigId(0x80862812U, 0x80862812U));
 	assert(!shouldStripCodecConfigId(0U, 0x80862812U));
+
+	// Issue #296: TCSEL (PCI cfg 0x44 bits 2:0) set to 7 preserving upper 5 bits.
+	assert(patchTcsel(0x00U) == 0x07U);
+	assert(patchTcsel(0xA0U) == 0xA7U);
+	assert(patchTcsel(0xA5U) == 0xA7U);
+	assert(patchTcsel(0xF7U) == 0xF7U);
 	return 0;
 }

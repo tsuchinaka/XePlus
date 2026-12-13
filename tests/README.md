@@ -442,3 +442,20 @@ boundary. The existing Display13 PWM branch also makes no AUX calls and preserve
 the modeled sink. `profile_admission` and `framebuffer_common[_native]` separately
 protect Display12 backend selection and installation dispatch; their combination
 is not a full kernel startup replay.
+
+`tgl_priority_binding` checks effective RCS binding priority after a native
+rebind attempt: timeout retains the old index and binding counts, so the final
+priority publication retains its old value while successful migrations and other
+engines/modes retain native behavior. `tgl_priority_binding_native` requires the
+qualified accelerator and IOAccel images.
+
+`tgl_hang_wake_fix` verifies the `TGLHangWakeFix` jump-table invariants, body
+byte qualification (entry/dispatch/unbalanced tail), and single-byte jump-table
+redirect for `IntelAccelerator::gatherKeyRingData(CCS0)` to the clean epilogue.
+`tgl_hang_wake_fix_native` and `tgl_hang_wake_install.py` require the pinned
+`AppleIntelTGLGraphics` donor binary.
+
+`tgl_csb_wake` checks `TGLCSB::prepareDeferredWake`, `shouldProcessCSB`, and the
+conservative `pointerResetWrite(11) == 0x0F0F0B0B` mask (preserving bits 15:12
+until hardware A/B). Live S0ix sleep/wake and GPU execution require hardware
+verification.
