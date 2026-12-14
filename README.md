@@ -28,52 +28,63 @@ A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7` base, rele
 | **Bluetooth (`Real88BT` `0BDA:B00C`)** | Broken | `Real88BT.kext` does not load in kernel on this machine (`Bluetooth Off`, `bluetoothd` fault loop). Keep `bluetoothd` enabled to avoid a `~20 MB/min` `coreaudiod` leak. |
 | **Other Intel iGPUs (`9A49`, ADL, RPL)** | Untested | Guarded upstream `WhateverXe` support preserved, not hardware-verified in this fork. |
 
+### Recent fixes (2026-12-13)
+
 Live on the HP 240 G8 (TGL-U B0, Tahoe 26.7.3) with XeGuC modo3 and the XePlus-Graphics `mtlcompute` payload:
 
-- **GPU resets no longer degrade the session:** the LNCFCMOCS L3CC table is recorded pre-reset and restored post-reset (#309), including an independent `processGPUReset` route for GuC modes (the CSB12 installer is host-scheduler-gated).
-- **Scanout coherency (#321):** PAT2..7 → WT/UC and WB MOCS2..7 → `LE_0_PAGETABLE`, applied at streamer init/wake/reset and accelerator start (opt-out `-wex-no-coherency`); donor values verified live (PAT `[3,0,3,3,3,3,3,3]`, GLOBAL_MOCS matching upstream ADL-U observations).
-- **Power:** `PG_ENABLE` programmed at boot (`-xeguc-pg`, `0x1E`) lifting the GT clock ceiling ~100 MHz under load; Performance/GpuFocus may sustain PL1 at 35 W on the known 28 W SKU (lower/unknown TDPs keep safe ceilings); Liquid Glass active-frame floors (650/800 MHz) in the Performance/GpuFocus profiles.
-- **Metal device naming:** in-memory patch of the MTL driver's hardcoded `TGL`/`Unknown` strings to per-GPU family/product — the signed bundle on disk is untouched.
-- **GuC-mode hardening:** native SafeForceWake capture with a CSB forcewake null-guard fallback, B0 workarounds unlocked under GuC, `GraphicsSchedulerSelect=3` publication under `-xeguc-modo3`.
-- **Panel:** post-S3 eDP backlight PWM period/ctl auto-restore in the register-write hook.
-- Tests: **246 CPU tests pass** (`python3 tools/test.py`).
+| Area | Fix | Receipts / notes |
+| --- | --- | --- |
+| **Reset resilience (#309)** | LNCFCMOCS L3CC table recorded pre-reset, restored post-reset; independent `processGPUReset` route for GuC modes (CSB12 installer is host-scheduler-gated) | `TGLL3CCResetRouted`, `TGLL3CCRecorded/Table/Restores` |
+| **Scanout coherency (#321)** | PAT2..7 → WT/UC and WB MOCS2..7 → `LE_0_PAGETABLE` at init/wake/reset/accelerator-start (opt-out `-wex-no-coherency`); donor values verified live (PAT `[3,0,3,3,3,3,3,3]`) | `TGLCoherencyRouted/Qualified/Applies` |
+| **Power** | `PG_ENABLE` at boot (`-xeguc-pg`, `0x1E`) lifting the GT clock ceiling ~100 MHz; PL1 35 W sustained for Performance/GpuFocus on the known 28 W SKU (lower/unknown TDPs keep safe ceilings); 650/800 MHz active-frame floors | `debug.g15pg_info`, `debug.xepm.*` |
+| **Metal naming** | In-memory patch of the MTL driver `TGL`/`Unknown` strings to per-GPU family/product (signed bundle untouched) | `XePlusMetalFamily/Product` |
+| **GuC hardening** | Native SafeForceWake capture + CSB forcewake null-guard fallback; B0 workarounds unlocked under GuC; `GraphicsSchedulerSelect=3` publication under `-xeguc-modo3` | `G15Sched4`, `TGLG4B0WorkaroundsReady` |
+| **Panel** | Post-S3 eDP backlight PWM period/ctl auto-restore in the register-write hook | — |
+| **Tests** | **246 CPU tests pass** (`python3 tools/test.py`) | — |
 
 ## What's different from upstream
 
 All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless opted in:
 
-- **UHD G4 (`9A78`) caps (verified):** Sets the 6-bank URB layout (`384 KiB` / 6 subslices), patches `fL3CacheSizeInKb` to `2880 KiB` (instead of the 8-bank `3840 KiB`), and reads `GEN6_RP_STATE_CAP` (`0x145998`) to expose the real `100–1250 MHz` clock range. Keep `AAPL,ig-platform-id` at `0x9A490000`.
-- **Power profile, live C-state toggle & non-root sensors (`-wex-pmg4`):**
-  - *Verified on TGL-U / UHD G4:* Enables C6/C8/C10, disables unsupported C3/C7s (live toggleable via `debug.xepm.cst=0|1`), puts unbound TGL PCI devices (`9A03`, `9A11`) into `D3hot`, auto-applies `PL1` up to silicon TDP (`28 W` on i3-1115G4 when unlocked) plus GPU-favoring power balance (`PP0=4`, `PP1=28`) on boot and wake (preserving custom limits and profiles across S3/S0ix wake; pass `-wex-perf` to boot directly into Performance profile `1` with `EPP=64` and `PP0=8`), and exposes live `sysctl debug.xepm.*` knobs (`profile` `0=balanced/1=perf/2=quiet/3=gpu/-1=custom`, `gpu_min_mhz`, `gpu_max_mhz`, `epp`, `pl1_mw`, `pl2_mw`, `pp0_policy`, `pp1_policy`, `cst`).
-  - *Non-root telemetry:* `debug.xepm.sensors` exposes package/core temperatures, RAPL energy counters (Package / CPU / GPU), and both requested (`req`) and actual `RPSTAT1` (`act`) GT MHz without `sudo` (run `python3 tools/xe_sensors.py --watch`).
-  - *Broad support (**untested**):* Under `-wex-pmg4`, includes Alder Lake / Raptor Lake host-bridge MCHBAR IDs, driverless PCI `D3hot` IDs, and `CPUID 0x1A` hybrid P-core HWP performance rescaling (`debug.xepm.hybrid`); no-op on uniform Tiger Lake CPUs.
-- **Metal/Vulkan completion stall fix (`TGLFenceKick`, `#130`, verified under `-wex-pmg4`):** Hooks `IGHardwareCommandStreamer5::handleFlushNotifyInterruptSecondary` (4 byte-verified sites) and schedules a single 200 µs delayed re-check through Apple's own `IOInterruptEventSource` / `IOWorkLoop` when a flush-notify misses a stamp update, eliminating 100–125 ms `IOAccelFenceMachine` spikes (`debug.xepm.{fence_kick,fence_misses,fence_kicks}`).
-- **Metal working-set override (`framebuffer-unifiedmem`, verified):** Optional `DeviceProperties` entry on `IGPU` (e.g. `000000c0` for `3072 MiB`), clamped to `[512 MiB, min(3584 MiB, RAM / 2)]`, raising `"VRAM,totalMB"` and `MTLDevice.recommendedMaxWorkingSetSize`.
-- **TGL-B0 RCS & post-wake GSYNC fixes (`#267`, verified on `9A78`, untested on `9A49`):** Enables the 5 Gen12/TGL-B0 workarounds on physical `9A78` and `9A49` rev `0x01` and tracks engine resets so `0xB0A0[2]` is re-applied once after sleep/wake or a GT reset.
-- **Safari `WebKit.GPU` allowlist (`#277`, verified):** Allows `CS` (from Graphics `0.4.6`) and `impostor_orig.dylib` (used by the optional Metal 14 / Vulkan shim in [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics)) inside the `WebKit.GPU` sandbox.
-- **Global GPU submit & IRQ hot-path optimizations (verified):**
-  - Gates heavy per-submit diagnostic MMIO telemetry (`tglSubmitHistoryRecord` and periodic `tglRPCSPowerObserve` / register sampling) behind opt-in `-wex-diag`, removing ~34 uncached MMIO reads and ~128 `nofault` kernel reads per normal RCS submission while keeping hang-time capture (`tglHangPreStopWake`) and boot receipts intact.
-  - Skips redundant per-submit `0xD84`/`0xB0A0` MMIO reads in `TGLGSYNC` once `0xB0A0[2]` is confirmed applied for the current reset generation (re-checks automatically on first submit and after any wake or GT reset).
-  - Caches `-wex-tgl-hold-render-wake` at init (removing per-submit boot-arg string parsing), guards `TGLFenceKick` atomic RMWs with acquire loads on the fast path, and isolates read-mostly `kern_xepm` flags from hot IRQ/RPS counters with `alignas(64)`.
-- **TGL stability & media teardown fixes (`#213`/`#262`, `#62`/`#137`, `#200`/`#163`):**
-  - Skips benign Gen12 CSB12 duplicate same-context completion entries (`#213`/`#262`) instead of triggering a `CSB12-intake error=4` kernel panic while preserving `r103` raw-zero rejection.
-  - Adds a bounded 50 ms `TGLContextTeardownBarrier` (`IGHardwareContext::free` / `IGAccelTask::free`, vtable-verified against `IGScheduler5`, opt-out `-wex-no-teardown-drain`) to drain in-flight post-sync writes before freeing GPU contexts (`#62`/`#137`).
-  - Disables parallel CCS (`TGLNoCCSReady`, byte-verified `EnableMultiContext` clear) by default on qualified Tiger Lake-LP G4 B0 silicon under `-disablegfxfirmware` (opt-out `-wex-ccs`, opt-in `-wex-noccs` on other GPUs) so Metal compute executes on RCS instead of hitting the Intel TGL PRM Vol 14 dual-context SVSM hang or the shared `GDRST = 0x2` render-domain reset wipe (`#200`/`#163`).
-  - Caps `IGScheduler5::checkForProgress` (`TGLProgressWatchReady`) at 200 ms from `IGAccelEventMachine::eventTimeout`, clears latched Gen12 `RESET_CTL` bits after `GDRST`, guards shared render-domain RCS registers across CCS resets, and supports opt-in `-wex-vp9` (`IOGVAXDecode=2`) plus Orion and `V9` in `XeDataPolicy`.
-- **Tiger Lake HDMI / DisplayPort audio & GMBUS (`TGLHDMIAudioReady`, `TGLGMBusNakSpinPatch`):**
-  - Cuts the `hwDoGMBusRequest` NAK timeout busy-spin back-edges (`75–331 ms` per retry) on Sequoia so unresponsive HDMI DDC probes do not stall `VoodooI2C` (`-wex-hdmi-edid-fallback` opts into a 1080p60 CEA fallback EDID for broken DDC level shifters).
-  - Acquires a balanced `AppleIntelPowerWell` PG3 reference, repairs broken TGL BIOS `AUD_FREQ_CNTRL` (`0x9010 -> 0x8010`), runs the Intel HDA `CGCTL` + `0x65F10` wake pulse strictly when PG3 is powered (clearing bit 15 right after reset so S0ix wake stays clean), enables `AppleHDAFunctionGroup` discovery/PCM caps strictly for Intel `0x8086xxxx` codecs alongside analog codecs (`ALC236`), maps `TRANS_DDI_FUNC_CTL` to Combo (`0x04/0x06/0x08`) and Type-C (`0x0A..0x0F`) pins, writes ELD v2, and transmits HDMI CEA-861 or DP SDP Audio InfoFrames (opt-out `-wex-no-hdmi-audio`).
+### Core features
+
+| Feature | Details | Condition |
+| --- | --- | --- |
+| **UHD G4 (`9A78`) caps** | 6-bank URB layout (`384 KiB` / 6 subslices); `fL3CacheSizeInKb` patched to `2880 KiB` (instead of the 8-bank `3840 KiB`); `GEN6_RP_STATE_CAP` (`0x145998`) read for the real `100–1250 MHz` clock range. Keep `AAPL,ig-platform-id` at `0x9A490000`. | Verified |
+| **Power profile & sensors** | C6/C8/C10 enabled, C3/C7s disabled (live toggle `debug.xepm.cst=0\|1`); unbound TGL PCI devices (`9A03`, `9A11`) into `D3hot`; PL1 auto-applied up to silicon TDP (28 W on i3-1115G4; 35 W ceiling for Performance/GpuFocus) with PP policy (auto `PP0=4`/`PP1=28`, preserved across S3/S0ix wake); live `debug.xepm.*` knobs: `profile` (`0`=balanced/`1`=perf/`2`=quiet/`3`=gpu/`-1`=custom), `gpu_min_mhz`, `gpu_max_mhz`, `epp`, `pl1_mw`, `pl2_mw`, `pp0_policy`, `pp1_policy`, `cst`. Non-root `debug.xepm.sensors`: package/core temps, RAPL counters (Package/CPU/GPU), requested (`req`) + actual `RPSTAT1` (`act`) GT MHz — `python3 tools/xe_sensors.py --watch`. Broad (untested): ADL/RPL MCHBAR IDs, driverless-PCI `D3hot` IDs, hybrid P-core HWP rescaling (`debug.xepm.hybrid`); no-op on uniform Tiger Lake. | `-wex-pmg4` (auto on TGL; `-wex-perf` boots Performance `PP0=8`/`EPP=64`; opt-out `-wex-no-pmg4`) |
+| **Metal/Vulkan completion stall fix (`TGLFenceKick`, `#130`)** | Hooks `IGHardwareCommandStreamer5::handleFlushNotifyInterruptSecondary` (4 byte-verified sites); single 200 µs delayed re-check via native `IOInterruptEventSource`/`IOWorkLoop` on missed stamp update — eliminates 100–125 ms `IOAccelFenceMachine` spikes (`debug.xepm.{fence_kick,fence_misses,fence_kicks}`). | Verified under `-wex-pmg4` |
+| **Metal working-set override** | Optional `framebuffer-unifiedmem` DeviceProperties entry on `IGPU` (e.g. `000000c0` for `3072 MiB`), clamped to `[512 MiB, min(3584 MiB, RAM / 2)]`; raises `"VRAM,totalMB"` and `MTLDevice.recommendedMaxWorkingSetSize`. | Opt-in property (verified) |
+| **TGL-B0 RCS & post-wake GSYNC fixes (`#267`)** | 5 Gen12/TGL-B0 workarounds enabled on physical `9A78` and `9A49` rev `0x01`; engine-reset tracking re-applies `0xB0A0[2]` once after sleep/wake or GT reset. | Verified on `9A78`, untested on `9A49` |
+| **Safari `WebKit.GPU` allowlist (`#277`)** | Allows `CS` (from Graphics `0.4.6`) and `impostor_orig.dylib` (optional Metal 14 / Vulkan shim in [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics)) inside the `WebKit.GPU` sandbox. | Verified |
+
+### Stability & hot-path fixes
+
+| Area | Fix | Condition |
+| --- | --- | --- |
+| **Submit/IRQ hot path** | Diagnostic MMIO telemetry (`tglSubmitHistoryRecord`, periodic `tglRPCSPowerObserve`) gated behind `-wex-diag` — removes ~34 uncached MMIO + ~128 `nofault` reads per RCS submission (hang capture `tglHangPreStopWake` and boot receipts intact). GSYNC skips redundant `0xD84`/`0xB0A0` reads once applied per reset generation. `-wex-tgl-hold-render-wake` cached at init; `TGLFenceKick` RMWs acquire-guarded; `kern_xepm` flags `alignas(64)`-isolated from hot counters. | Verified |
+| **CSB12 duplicates (`#213`/`#262`)** | Benign Gen12 duplicate same-context completions skipped instead of `CSB12-intake error=4` panic (`r103` raw-zero rejection preserved). | Default |
+| **Context teardown (`#62`/`#137`)** | Bounded 50 ms `TGLContextTeardownBarrier` (`IGHardwareContext::free` / `IGAccelTask::free`, vtable-verified vs `IGScheduler5`) drains in-flight post-sync writes before freeing contexts. | Opt-out `-wex-no-teardown-drain` |
+| **No-CCS compute (`#200`/`#163`)** | Parallel CCS disabled by default on qualified Tiger Lake-LP G4 B0 under `-disablegfxfirmware` (byte-verified `EnableMultiContext` clear): Metal compute runs on RCS, avoiding the dual-context SVSM hang and shared `GDRST=0x2` render-domain wipe. | Opt-out `-wex-ccs`; opt-in `-wex-noccs` on other GPUs |
+| **Event progress cap (`#200`/`#163`)** | `IGScheduler5::checkForProgress` (`TGLProgressWatchReady`) capped at 200 ms from `IGAccelEventMachine::eventTimeout`; latched Gen12 `RESET_CTL` bits cleared after `GDRST`; shared render-domain RCS registers guarded across CCS resets. | Default |
+| **VA admission** | Opt-in `-wex-vp9` publishes `IOGVAXDecode=2` (VA library component is separate, upstream #295); Orion and `V9` in `XeDataPolicy`. | `-wex-vp9` |
+| **HDMI/DP audio & GMBUS** | `hwDoGMBusRequest` NAK busy-spin cut (75–331 ms retries) on Sequoia (`-wex-hdmi-edid-fallback` = 1080p60 CEA fallback EDID for broken DDC shifters); balanced `AppleIntelPowerWell` PG3 reference held; BIOS `AUD_FREQ_CNTRL` repair (`0x9010 -> 0x8010`); HDA `CGCTL` + `0x65F10` wake pulse only when PG3 powered (bit 15 cleared after reset, S0ix-safe); codec discovery strictly Intel `0x8086xxxx` alongside `ALC236`; `TRANS_DDI_FUNC_CTL` Combo/Type-C pin map; ELD v2 + HDMI CEA-861 / DP SDP infoframes. | Opt-out `-wex-no-hdmi-audio`; receipt `TGLHDMIAudioReady` |
 
 ## Install
 
 1. Add **Lilu 1.7.2+**, `XePlus.kext` (after Lilu), [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor/releases/latest), and `AMFIAnchorInjector.kext` to OpenCore. Do not load WhateverGreen or WhateverXe alongside it.
 2. Set `csr-active-config` to `03080000` (`0x803`).
-3. On Tiger Lake-U/H laptops (`8086:9A78` / `9A49`), **3D acceleration (`-allow3d`), host scheduling (`-disablegfxfirmware`), and the power profile + `TGLFenceKick` (`-wex-pmg4`) are now enabled automatically** (opt-out with `-wex-noaccel`, `-wex-guc`, `-wex-no-pmg4`). Optional `boot-args`:
-   ```text
-   -wex-tgl-edp-keep
-   ```
-   Use `-wex-tgl-edp-keep` if the internal eDP panel goes black at boot, `-wex-vp9` if you installed an optional VP9 VA library, `-wex-no-edp` on desktops/mini PCs with no internal panel, or `-allow3d -disablegfxfirmware` if testing Alder Lake-N.
-4. Set **DVMT Pre-Allocated** to `96MB` in BIOS. If locked at `60MB`, add `-igfxdvmt` and set `framebuffer-patch-enable = 01000000` and `framebuffer-stolenmem = 0000C003` on `IGPU`.
+3. Boot-args (the first row is auto-enabled on TGL-U/H laptops — opt out with `-wex-noaccel`, `-wex-guc`, `-wex-no-pmg4`):
+
+   | Boot-arg | Effect |
+   | --- | --- |
+   | `-allow3d -disablegfxfirmware -wex-pmg4` | **Auto-enabled on TGL-U/H:** 3D acceleration, host scheduling, power profile + `TGLFenceKick` |
+   | `-wex-tgl-edp-keep` | Internal eDP panel goes black at boot → keep the firmware link |
+   | `-wex-vp9` | You installed an optional VP9 VA library → publish `IOGVAXDecode=2` |
+   | `-wex-no-edp` | Desktops/mini PCs with no internal panel |
+   | `-allow3d -disablegfxfirmware` | Testing Alder Lake-N |
+   | `-igfxdvmt` (+ `framebuffer-patch-enable = 01000000`, `framebuffer-stolenmem = 0000C003` on `IGPU`) | DVMT locked at `60MB` instead of `96MB` (step 4) |
+
+4. Set **DVMT Pre-Allocated** to `96MB` in BIOS. If locked at `60MB`, use the `-igfxdvmt` row above.
 5. Boot macOS, install the matching [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics/releases) (`0.0.1`) package, and reboot.
 
 Supported macOS versions follow upstream `0.8.7`: Big Sur (`11.7.11`), Monterey (`12.7.6`), Ventura (`13.7.8`), Sonoma (`14.8.9`), Sequoia (`15.8.x`), and Tahoe (`26.7+`). See [docs/device-selection.md](docs/device-selection.md) for PCI IDs.
