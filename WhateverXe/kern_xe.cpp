@@ -501,8 +501,11 @@ __attribute__((noinline)) void tglInstallProgressWatch(KernelPatcher &patcher,si
   ready=patcher.routeMultiple(index,hook,1,address,size);
   patcher.clearError();
   if(ready && timeoutBytes && !checkKernelArgument("-wex-tgl-no-timeout-watch")) {
+   // XeGuC also routeMultiples eventTimeout. A short jump cannot be chained
+   // and Lilu panics: "previous plugin had short jump type". Long is 14
+   // bytes and the qualified prologue's next boundary is 17.
    KernelPatcher::RouteRequest timeoutHook[] {{timeout,reinterpret_cast<mach_vm_address_t>(wrapTGLEventTimeout),orgTGLEventTimeout}};
-   timeoutWatch=patcher.routeMultiple(index,timeoutHook,1,address,size);
+   timeoutWatch=patcher.routeMultipleLong(index,timeoutHook,1,address,size);
    patcher.clearError();
    if(timeoutWatch && !tglTimeoutPublishCall)
     tglTimeoutPublishCall=thread_call_allocate(tglTimeoutPublish,nullptr);

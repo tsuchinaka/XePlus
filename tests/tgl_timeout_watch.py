@@ -37,6 +37,8 @@ assert '0x55, 0x48, 0x89, 0xE5' in xe
 assert '0x48, 0x83, 0xEC, 0x18' in xe
 assert 'size>0x15f22+sizeof(tglEventTimeoutPrologue)' in install
 assert '-wex-tgl-no-timeout-watch' in install
+assert 'routeMultipleLong(index,timeoutHook,1,address,size)' in install
+assert 'routeMultiple(index,timeoutHook' not in install
 assert 'thread_call_allocate(tglTimeoutPublish,nullptr)' in install
 assert 'printf("XePlus: progress watch' in install
 assert 'printf("XePlus: kext init\\n")' in start
