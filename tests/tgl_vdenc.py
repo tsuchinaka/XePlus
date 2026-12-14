@@ -100,7 +100,7 @@ def build_product(directory, source, instrumented=False):
     lilu = (ROOT/'Lilu.kext').resolve()/'Contents/Resources'
     require((sdk/'Headers').is_dir() and (lilu/'Headers').is_dir(),
             'VDEnc registration replay requires the build SDK and Lilu headers')
-    (directory/'WhateverXe').mkdir()
+    (directory/'XePlus').mkdir()
     _, _, commands = next(compile_targets(sdk, lilu, directory, release=True))
     unit = ROOT/'WhateverXe/kern_xe.cpp'
     _, obj, command = next(record for record in commands if record[0] == unit)
@@ -208,6 +208,8 @@ class Replay:
         # kernel services report absence, and unexpected calls fail in Image.link.
         for name, result in {
             '_PE_parse_boot_argn': C.c_bool,
+            '__Z11xePmEnabledv': C.c_bool,
+            '_printf': None,
             '_lilu_os_log': None,
             '_IOLog': None,
             '_current_thread': C.c_void_p,
