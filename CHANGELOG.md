@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.0.4
+
+Update XePlus to 0.0.4 (based on WhateverXe 0.9.0) and update XePlus-Graphics to 0.0.2.
+
+> **Hardware test warning:** This release has only been tested on an **HP 240 G8** with an **Intel Core i3-1115G4** and **Intel UHD Graphics G4 (`8086:9A78`)**. Other GPUs, CPUs, laptops, and configurations are untested; use at your own risk.
+
+### Highlights
+
+- **Hardware VP9 decode on Tahoe:** with XePlus-Graphics 0.0.2 and `-wex-vp9`, VideoToolbox now matches and decodes VP9 in hardware on Tiger Lake alongside the existing H.264/HEVC path.
+- **WhateverXe 0.9.0 Tiger Lake display fixes:** eDP link training now selects rates from the panel DPCD table and preserves qualified rates and capabilities across AUX failures and refreshes.
+- **Reset resilience and hang diagnostics:** LNCFCMOCS L3CC restore and scanout coherency across GPU resets, plus a bounded timeout witness and storm capture that preserve onset evidence.
+- **Power and GuC scheduler 3:** sustained PL1 is capped at package TDP in every profile, Turbo-like active-frame GPU floors are available in Performance/GpuFocus, and XePlus coordinates with `-xeguc-modo3`.
+
+### Added
+
+- Add hardware VP9 decode support on Tahoe with XePlus-Graphics 0.0.2: `-wex-vp9` now publishes `IOGVAVP9Decode` and `IOGVAVP9DecodeCapabilities` (profiles 0 and 2) alongside `IOGVAXDecode=2`, which VideoToolbox matching and AppleGVA use to expose and create VP9 sessions. The paired Graphics adapter routes VP9 to Tahoe's system Ice Lake VA driver with Gen12 HCP command conversion while keeping the original Tiger Lake VA driver for H.264/HEVC.
+- Add opt-in `-wex-hevc-enc` IORegistry admission (`IOGVAHEVCEncode=2`, `IOGVACodec=Gen11`) for paired userland HEVC encoders.
+- Add opt-in `-wex-tglva-pitch-fix` sanitizer for the doubled `SurfacePitch` sideband in `IGAccelVideoContext::patch_codechal_command_buffer` media surface-state entries, with donor-byte qualification (`WEXTGLVAPitchFixReady`/`Hits`).
+- Add opt-in Tiger Lake eDP recovery controls: `-wex-edp-fix-training` (DDI/PG power-domain and link-training repair), `-wex-edp-wake-cycle` / `-wex-edp-full-cycle` (wake cycle replay), and `-wex-edp-optional-rate` for panels that report no maximum link rate and expose optional rates. Enable the ICL-to-TGL CFGCR address fix on eDP-only systems and tear down sleep-time DDI/transcoder state before a mode set.
+- Apply the Tiger Lake GT, VDBox0, and engine workarounds required by the hardware at accelerator start (`TGLGTWorkaroundsReady`: DFR disable `Wa_14011059788`, VDBox0 IECP clock-gate disable `Wa_14011060649`, and global masked RCS/sampler/row-engine workarounds before the first context restore), with opt-out `-wex-tgl-no-gt-wa`. Add opt-in `-wex-tgl-perctx-preempt` and `-wex-tgl-no-posh-cg` context toggles.
+- Patch the Metal driver's `TGL`/`Unknown` device-name strings in memory to the per-GPU family/product (`XePlusMetalFamily`, `XePlusMetalProduct`); the signed bundle on disk is unchanged.
+
+### Fixed
+
+- Port the Tiger Lake fixes from WhateverXe 0.9.0: select and program eDP training rates from the panel's DPCD link-rate table, preserve qualified rates and capabilities across AUX failures and refreshes, keep an already-matching firmware eDP link unreset with `-wex-tgl-edp-keep`, retry transient DP equalization AUX reads, require receiver interlane alignment before training completes, and fall back to eDP profile zero after a complete VBT identity lookup miss. Alder Lake/Raptor Lake USB-C Alt Mode and Display13-only changes from 0.9.0 are not ported.
+- Record and restore the LNCFCMOCS L3CC table across GPU resets (`TGLL3CCRecorded/Table/Restores`), routed independently in GuC modes (opt-out `-wex-no-l3cc`).
+- Apply Tiger Lake scanout coherency (`#321`): program PAT2..7 to WT/UC and route write-back MOCS2..7 through the page-table PAT at init, wake, reset, and accelerator start (`TGLCoherencyApplies`; opt-out `-wex-no-coherency`).
+- Recognize `-xeguc-modo3` as GuC scheduling in XePlus, unlock Tiger Lake B0 workarounds under firmware-kept scheduling, publish `GraphicsSchedulerSelect=3`, capture native SafeForceWake under GuC scheduler 3, and fall back to it when the host-scheduler CSB12 installers are not active.
+- Restore the eDP backlight PWM period and enable registers after PCH reset on wake when the period reads back zero.
+- Allocate the AppleIntelTGLCompat DSB buffer write-combined, flush the GGTT TLB after queued framebuffer writes, and cache the admitted controller.
+- Cap sustained PL1 at package TDP in every power profile (28 W on the i3-1115G4; the manual sysctl ceiling remains 35 W), and keep 650/800 MHz active-frame GPU floors in Performance and GpuFocus profiles.
+- Keep immutable framebuffer patch tables in static storage (`#334`), keeping the DEBUG installer frame inside its kernel stack budget.
+- Preserve the first detailed hang capture during a repeated signature storm (`TGLHangStormStatus`) instead of overwriting the onset snapshot.
+- Record and publish the accelerator's per-stamp timeout call (`TGLTimeoutWatchStatus`, `TGLTimeoutWatchReady`) on qualified donor bounds without changing the native channel return. Route `IGAccelEventMachine::eventTimeout` with a long jump compatible with XeGuC, keep it quiet until accelerator start returns, and allow opt-out with `-wex-tgl-no-timeout-watch`.
+
+### Compatibility
+
+- Pair with XePlus-Graphics 0.0.2 (or newer). Hardware VP9 decode on Tahoe requires XePlus-Graphics 0.0.2 and boot-arg `-wex-vp9`.
+- macOS support follows WhateverXe 0.9.0: Big Sur (`11.7.11`), Monterey (`12.7.6`), Ventura (`13.7.8`), Sonoma (`14.8.9`), Sequoia (`15.8.x`), and Tahoe (`26.7+`).
+
 ## 0.0.3
 
 Update XePlus to 0.0.3 and keep XePlus-Graphics at 0.0.1.
@@ -15,13 +55,6 @@ Update XePlus to 0.0.3 and keep XePlus-Graphics at 0.0.1.
 - Scale backlight PWM duty writes (`0xC8258`) to the live hardware period (`0xC8254`) when it differs from the controller target (`#325`), fixing cold-boot brightness caps without altering period registers.
 - Add surface-state no-AUX fast path in `wrapTGLSurfaceAux` (`#301`) for qualified Tiger Lake GT2/G4 targets.
 - Admit VCS2-only Tiger Lake GT1 SKUs (`media mask 0x04`, `#317`) in `decodeSmallGT` while preserving desktop Alder Lake-S VCS0 requirements.
-- Keep immutable framebuffer patch tables in static storage (`#334`, informed by upstream WhateverXe). Patch bytes are unchanged; the DEBUG installer frame stays inside its kernel stack budget.
-- Publish the per-stamp timeout witness off the event-machine path, and only after accelerator start returns. The route uses `routeMultipleLong` because XeGuC also wraps `eventTimeout`; a short jump makes Lilu panic (`previous plugin had short jump type`). The prologue must match a 17-byte instruction boundary. `printf("XePlus: ...")` is what the verbose console shows. Opt out with `-wex-tgl-no-timeout-watch`.
-- Preserve the first detailed hang capture during a storm (`TGLHangStormStatus`): repeated captures with the same `IPEHR`/`INSTDONE`/context signature are counted instead of overwriting the onset snapshot, which is the only record that can name the guilty work when Apple's restart path skips every cycle with `no channel associated with the stamp`.
-- Record the accelerator's per-stamp timeout call (`TGLTimeoutWatchStatus`, `TGLTimeoutWatchReady`) on the already-qualified donor bounds. The native channel is returned unchanged; the receipt shows which stamp index was asked to time out and whether a channel was returned, making a skipped restart attributable.
-- Publish `IOGVAVP9Decode` + `IOGVAVP9DecodeCapabilities` (profiles 0 and 2) alongside the existing opt-in `-wex-vp9` admission, mirroring the HEVC capabilities shape. Measured: `IOGVAXDecode=2` alone still leaves `VTIsHardwareDecodeSupported(VP9)=false` and session creation failing before any driver call; the caps dictionary is the advertisement VideoToolbox matching consults. Advertisement only — the VA driver still has no VP9 context, so sessions may still fail downstream.
-- Cap sustained PL1 at package TDP in every profile, including Performance and GPU Focus (28 W on the i3-1115G4). Linux RAPL on this SKU (`turbostat`, 2026-12-14) holds PL1 at 15 W for 28 s and allows 35 W only as the ~2.4 ms PL2 burst; the previous raise of sustained PL1 to the 35 W ceiling is removed. The manual sysctl ceiling stays 35 W.
-- Port the Tiger Lake fixes from WhateverXe 0.9.0: select and program eDP training rates from the panel link-rate table (DPCD), preserve qualified rates/capabilities across AUX failures and refreshes, keep an already-matching firmware eDP link unreset under `-wex-tgl-edp-keep` while retaining last-verified panel capabilities, retry transient DP equalization AUX reads and require receiver interlane alignment before training completes, and fall back to eDP profile zero after a complete VBT identity lookup miss. Alder Lake/Raptor Lake USB-C Alt Mode and Display13-only changes from 0.9.0 are not ported (not applicable to Tiger Lake). Full suite 253 passed.
 
 ### Added
 
