@@ -170,5 +170,6 @@
   "-wex-edp-optional-rate": [],
   "-wex-edp-wake-cycle": [],
   "-wex-edp-full-cycle": [],
-  "-wex-tglva-pitch-fix": []
+  "-wex-tglva-pitch-fix": [],
+  "-wex-hevc-enc": []
 }

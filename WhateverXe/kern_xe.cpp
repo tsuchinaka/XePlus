@@ -16309,6 +16309,20 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	    OSDynamicCast(OSDictionary, that->getProperty("IOGVAHEVCDecodeCapabilities")))
 		that->setProperty("IOGVAHEVCDecode", "2");
 
+	// Opt-in HEVC VDEnc+HCP hardware encode admission for paired userland encoders.
+	const bool hevcEncRequested = checkKernelArgument("-wex-hevc-enc");
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXHEVCEncRequested", hevcEncRequested);
+	bool hevcEncReady = false;
+	if (hevcEncRequested &&
+	    OSDynamicCast(OSDictionary, that->getProperty("IOGVAHEVCEncodeCapabilities"))) {
+		if (!that->getProperty("IOGVAHEVCEncode"))
+			that->setProperty("IOGVAHEVCEncode", "2");
+		that->setProperty("IOGVACodec", "Gen11");
+		hevcEncReady = true;
+		SYSLOG("igfx", "TGL HEVC encode admission enabled (IOGVAHEVCEncode=2, IOGVACodec=Gen11)");
+	}
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXHEVCEncReady", hevcEncReady);
+
 	// VP9 decode admission mirrors HEVC: AppleGVAVPXDecoder registers vp09
 	// only when the GPU publishes IOGVAXDecode. Opt-in because the TGL VA
 	// driver has no VP9 context yet; publishing alone does not decode, the
