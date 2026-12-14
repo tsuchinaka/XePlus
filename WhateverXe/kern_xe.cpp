@@ -406,22 +406,29 @@ namespace {
 mach_vm_address_t orgTGLCheckProgress {}, tglEventTimeoutStart {}, tglEventTimeoutEnd {};
 mach_vm_address_t orgTGLEventTimeout {};
 TGLTimeoutWatch::State tglTimeoutState {};
+thread_call_t tglTimeoutPublishCall {};
 uint32_t tglProgressGiveUps {};
-// Native timeout selection is the gate before restart_channel. It is not
-// changed here: the wrapper only records which stamp index was asked for and
-// whether a channel was returned, so a skipped restart becomes attributable.
+// setProperty takes the registry lock. eventTimeout runs on the graphics
+// workloop during accelerator start, while that start already holds the
+// registry lock, so publishing here deadlocks the boot. The record stays in
+// memory; a preallocated thread call publishes it after this function returns.
+static void tglTimeoutPublish(thread_call_param_t, thread_call_param_t) {
+	auto root=IORegistryEntry::getRegistryRoot();
+	if(!root) return;
+	TGLTimeoutWatch::State snap {};
+	snap.count=__atomic_load_n(&tglTimeoutState.count,__ATOMIC_ACQUIRE);
+	for(uint32_t i=0;i<TGLTimeoutWatch::Slots;++i) snap.last[i]=tglTimeoutState.last[i];
+	uint64_t out[2+TGLTimeoutWatch::Slots*2] {};
+	TGLTimeoutWatch::publish(snap,out);
+	root->setProperty("TGLTimeoutWatchStatus",out,sizeof(out));
+}
 void *wrapTGLEventTimeout(void *machine,int32_t index) {
 	auto org=reinterpret_cast<void *(*)(void *,int32_t)>(orgTGLEventTimeout);
 	uint64_t ticks {};clock_get_uptime(&ticks);
 	uint64_t ns {};absolutetime_to_nanoseconds(ticks,&ns);
 	void *result=org ? org(machine,index) : nullptr;
 	TGLTimeoutWatch::note(tglTimeoutState,ns,index,result!=nullptr);
-	const auto n=tglTimeoutState.count;
-	if(n<=16 || !(n&7)) {
-		uint64_t out[2+TGLTimeoutWatch::Slots*2] {};
-		TGLTimeoutWatch::publish(tglTimeoutState,out);
-		IORegistryEntry::getRegistryRoot()->setProperty("TGLTimeoutWatchStatus",out,sizeof(out));
-	}
+	if(tglTimeoutPublishCall) thread_call_enter(tglTimeoutPublishCall);
 	return result;
 }
 bool wrapTGLCheckProgress(void *scheduler, unsigned type) {
@@ -477,6 +484,8 @@ __attribute__((noinline)) void tglInstallProgressWatch(KernelPatcher &patcher,si
    KernelPatcher::RouteRequest timeoutHook[] {{timeout,reinterpret_cast<mach_vm_address_t>(wrapTGLEventTimeout),orgTGLEventTimeout}};
    timeoutWatch=patcher.routeMultiple(index,timeoutHook,1,address,size);
    patcher.clearError();
+   if(timeoutWatch && !tglTimeoutPublishCall)
+    tglTimeoutPublishCall=thread_call_allocate(tglTimeoutPublish,nullptr);
   }
  }
  IORegistryEntry::getRegistryRoot()->setProperty("TGLTimeoutWatchReady",timeoutWatch);

@@ -24,12 +24,14 @@ struct State {
 };
 
 inline void note(State &s, uint64_t ns, int32_t index, bool result) {
-	Record &r = s.last[s.count % Slots];
+	const uint32_t c = __atomic_load_n(&s.count, __ATOMIC_RELAXED);
+	Record &r = s.last[c % Slots];
 	r.ns = ns;
 	r.index = index;
 	r.result = result ? 1 : 0;
 	r.reserved[0] = r.reserved[1] = r.reserved[2] = 0;
-	if (s.count != UINT32_MAX) ++s.count;
+	const uint32_t next = c == UINT32_MAX ? c : c + 1;
+	__atomic_store_n(&s.count, next, __ATOMIC_RELEASE);
 }
 
 // 1 = schema, 2 = count, then ns/{index|result<<32} pairs for each slot.

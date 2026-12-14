@@ -467,6 +467,11 @@ from runtime state, so both remain automatic. The DEBUG frame budget is the
 separate `boot_stack_limits` / `tools/build.py` check. This source check does
 not install patches or qualify hardware.
 
+`tgl_timeout_watch` checks the timeout ring and that `wrapTGLEventTimeout`
+does not call `setProperty`. The receipt is published from a preallocated
+thread call after the native function returns. A boot with the registry write
+inside `eventTimeout` stalled. This source check does not execute the accelerator.
+
 `tgl_hang_storm` pins the bounded storm state machine used by the failure-only
 hang capture. A repeated hang signature (IPEHR, INSTDONE, hardware ID, context
 ID) inside the window is counted but does not overwrite the first detailed
