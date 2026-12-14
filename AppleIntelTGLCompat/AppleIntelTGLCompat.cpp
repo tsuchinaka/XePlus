@@ -21,6 +21,9 @@ template <typename F> static F method(void *object, size_t offset) {
 }
 static void *manager(void *controller) { return field<void *>(controller, 0xc40); }
 static void *legacyTGLAccess;
+// Profile of a controller never changes; cache the first admitted controller so MMIO accesses
+// avoid a virtual call, metacast, and PCI profile lookup per register.
+static void *admittedController;
 static XELP::ProbeBinding probeBinding;
 static uint32_t probeBindingState; // 0 unbound, 1 publishing, 2 immutable/pinned.
 
@@ -28,6 +31,7 @@ static uint32_t probeBindingState; // 0 unbound, 1 publishing, 2 immutable/pinne
 // The separately bound Display13 port probe never opens this gate.
 static bool hardwareAllowed(void *controller) {
     if (!controller) return false;
+    if (controller == __atomic_load_n(&admittedController, __ATOMIC_ACQUIRE)) return true;
     auto service = static_cast<IOService *>(controller);
     auto pci = OSDynamicCast(IOPCIDevice, service->getProvider());
     const auto profile=XELP::deviceProfile(pci);
@@ -35,6 +39,7 @@ static bool hardwareAllowed(void *controller) {
     if(!profile.admitted() || (adapter!=XELP::DisplayAdapter::TGL && adapter!=XELP::DisplayAdapter::ADLS))return false;
     if(adapter==XELP::DisplayAdapter::TGL)
         __atomic_store_n(&legacyTGLAccess,manager(controller),__ATOMIC_RELEASE);
+    __atomic_store_n(&admittedController,controller,__ATOMIC_RELEASE);
     return true;
 }
 
@@ -185,7 +190,8 @@ extern "C" IOReturn tglSetupDSB(void *controller) {
         ggtt > 0x100000000ULL - size ||
         ((ggtt + size - 4096) >> 9) > pteBytes - 8)
         return kIOReturnBadArgument;
-    auto buffer = IOBufferMemoryDescriptor::withOptions(0x90, size, page_size);
+    // Display engine does not snoop CPU caches and framebuffer writes the DSB queue with plain stores.
+    auto buffer = IOBufferMemoryDescriptor::withOptions(0x90 | kIOMapWriteCombineCache, size, page_size);
     if (!buffer) return kIOReturnNoMemory;
     IOByteCount length = 0;
     const auto options = field<uint32_t>(controller, 0xcf0);
@@ -203,6 +209,10 @@ extern "C" IOReturn tglSetupDSB(void *controller) {
         *pte = ((physical + i) & mask) | 7;
     }
     __asm__ volatile("mfence" ::: "memory");
+    // Read back last PTE to flush posted writes, then invalidate GGTT TLB via GFX_FLSH_CNTL (0x101008).
+    (void)*reinterpret_cast<volatile uint64_t *>(ptes + ((ggtt + size - 4096) >> 9));
+    *reinterpret_cast<volatile uint32_t *>(mmioBase + 0x101008) = 1;
+    (void)*reinterpret_cast<volatile uint32_t *>(mmioBase + 0x101008);
     // Ownership is pinned until reboot in this bring-up revision. Do not unload
     // while the driver can DMA; a final stop hook must quiesce and release it.
     stored = buffer;

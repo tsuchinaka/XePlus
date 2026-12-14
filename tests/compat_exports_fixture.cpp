@@ -72,13 +72,14 @@ static void dsbSuccess(uint64_t ggtt,uint32_t pteBytes) {
     assert(tglSetupDSB(&m.controller)==kIOReturnSuccess);
     auto buffer=field<IOBufferMemoryDescriptor *>(&m.controller,0xCD8);
     assert(buffer && !buffer->releases && allocation.calls==1);
-    assert(allocation.bytes==0x12000 && allocation.options==0x90 && allocation.alignment==4096 && allocation.segmentOptions==0x40000);
+    assert(allocation.bytes==0x12000 && allocation.options==(0x90|kIOMapWriteCombineCache) && allocation.alignment==4096 && allocation.segmentOptions==0x40000);
     for(auto byte:buffer->bytes)assert(!byte);
     // One PTE per 4 KiB page, Gen12 physical address and valid/writable bits.
     // Check every other word too, so partial/wrong-base/extra writes cannot pass.
     const size_t first=(0x800000+ggtt/4096*8)/8;
+    const size_t flush=0x101008/8;
     for(size_t i=0;i<m.memory.size();++i)
-        assert(m.memory[i]==(i>=first && i<first+18 ? allocation.physical+(i-first)*4096+7 : before[i]));
+        assert(m.memory[i]==(i>=first && i<first+18 ? allocation.physical+(i-first)*4096+7 : i==flush ? ((before[i]&0xFFFFFFFF00000000ULL)|1ULL) : before[i]));
     assert(tglSetupDSB(&m.controller)==kIOReturnSuccess && allocation.calls==1);
 }
 static void dsbFailure(const char *mode) {

@@ -42,6 +42,7 @@ using IOByteCount=uint64_t;
 using IOReturn=int32_t;
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnUnsupported=-1,kIOReturnBadArgument=-2,
     kIOReturnNoMemory=-3,kIOReturnNoResources=-4;
+constexpr unsigned kIOMapWriteCombineCache=0x0400;
 static unsigned page_size=4096;
 struct Allocation {
     bool fail=false,nullBytes=false;
