@@ -171,5 +171,8 @@
   "-wex-edp-wake-cycle": [],
   "-wex-edp-full-cycle": [],
   "-wex-tglva-pitch-fix": [],
-  "-wex-hevc-enc": []
+  "-wex-hevc-enc": [],
+  "-wex-tgl-no-gt-wa": [],
+  "-wex-tgl-perctx-preempt": [],
+  "-wex-tgl-no-posh-cg": []
 }

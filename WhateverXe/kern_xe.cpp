@@ -22,6 +22,7 @@
 #include "kern_tglva_pitch_fix_policy.hpp"
 #include "kern_tgl_hang_wake_fix.hpp"
 #include "kern_display13_coherency.hpp"
+#include "kern_tgl_gt_wa.hpp"
 #include "kern_xelp_native_placement.hpp"
 #include <Headers/kern_disasm.hpp>
 #include <Headers/kern_crypto.hpp>
@@ -162,6 +163,8 @@ extern "C" __attribute__((naked,used)) void tglHangPreStopBridge() {
 static bool tglHangPreStopReady=false;
 static void (*tglHangPreStopNativeWake)(void *,bool,unsigned) {};
 static void tglCoherencyApplyBar(void *owner); // #321: defined near wrapTGLCSBInit
+static void tglGTWorkaroundsApplyBar(void *owner);
+static bool tglGTWorkaroundsEnabled;
 static uint32_t tglHangPreStopState;
 static TGLHangPreStop::Capture tglHangPreStopCapture{};
 static bool tglSameTailEnabled;
@@ -645,6 +648,7 @@ bool tglCCSAlignmentSerialize(void *,void *,OSSerialize *serializer) {
 uintptr_t tglCPSAllocate {},tglCPSCPUAddress {},tglCPSGPUAddress {};
 uintptr_t tglCPSRestoreOriginal {},tglCPSRestoreCaller {};
 static bool tglContextCacheEnabled;
+static bool tglNoPoshCGDisabled {};
 static uintptr_t tglContextCacheInitOriginal;
 static bool tglAlderLakeNGoldenRestore(void *context);
 static void adlnCaptureOwnedGolden(void *context);
@@ -695,8 +699,13 @@ static bool tglCPSPrepare(void *owner) {
  // Wa_1406941453 SAMPLER_MODE (0xE18C bits 15,0).
  // Every entry uses the masked-write encoding (mask in bits31:16), so
  // driver-owned bits in the same registers are preserved.
- const uint32_t batch[] {0,0x11000017,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x41004100,0x7018,0x20002000,0x7300,0x00400040,0x5584,0x00200020,0x2580,0x00060002,0x2248,0x08000800,0xE48C,0x02000200,0x2050,0x10801080,0x20EC,0x00020002,0xE18C,0x80018001,0x05000000};
+// Wait/signal completion helpers used inside tglCPSAllocate..tglCPSSerialize boundary
+const uint32_t batch[] {0,0x11000017,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x41004100,0x7018,0x20002000,0x7300,0x00400040,0x5584,0x00200020,0x2580,0x00070002,0x2248,0x08000800,0xE48C,0x02000200,0x2050,0x10801080,0x20EC,0x00020002,0xE18C,0x80018001,0x05000000};
  bzero(cpu,extent);memcpy(cpu,batch,sizeof(batch));
+ if(tglNoPoshCGDisabled) {
+  auto *words=reinterpret_cast<uint32_t *>(cpu);
+  words[16]=0x7304U;words[17]=0x02000200U; // -wex-tgl-no-posh-cg: drop 0x2248 POSH-CG override idempotently
+ }
  if(tglContextCacheEnabled)TGLContextCache::batch(cpu);
  // Publish CPU writes before first GPU use, independent of LLC policy.
  for(unsigned i=0;i<extent;i+=64)asm volatile("clflush (%0)"::"r"(cpu+i):"memory");
@@ -12893,16 +12902,20 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// r144: contexts can restore 2580 bit0 to1 (42/97 resident receipts).
 			// Select the global20EC bit0, which r135 clears and all97 receipts retain.
 			// Vol14 UP3 p53: object_preempt_en=20E0[14]?2580[0]:20EC[0].
+			// Opt-in -wex-tgl-perctx-preempt keeps 20E0[14]=1 so 2580[2:1]
+			// (WaDisableGPGPUMidThreadPreemption) takes effect per context.
 			static const uint8_t objectSelectorFind[] {0xC7,0x80,0xE0,0x20,0,0,0,0x40,0,0x40};
 			static const uint8_t objectSelectorReplace[] {0xC7,0x80,0xE0,0x20,0,0,0,0,0,0x40};
 			auto selectorSite=reinterpret_cast<uint8_t *>(address+0x25189);
+			const bool perCtxPreempt=!adlnDetected && checkKernelArgument("-wex-tgl-perctx-preempt");
 			bool selectorOK=objectPreemptOK && !memcmp(selectorSite,objectSelectorFind,sizeof(objectSelectorFind));
 			patcher.clearError();
-			if(selectorOK) {
+			if(selectorOK && !perCtxPreempt) {
 				KernelPatcher::LookupPatch patch {currentGraphics,objectSelectorFind,objectSelectorReplace,sizeof(objectSelectorFind),1};
 				patcher.applyLookupPatch(&patch,selectorSite,sizeof(objectSelectorFind)+1);
 				selectorOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(selectorSite,objectSelectorReplace,sizeof(objectSelectorReplace));
 			}
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLPerContextPreemptRequested",perCtxPreempt);
 			// r145: Linux Gen12 engine WA requires FF DOP clock gating disabled.
 			// Write20EC with mask bits1:0 (bit1 on, bit0 off), then restore EDX
 			// to r135's10000 before it also feeds2580. Do not alter compute mode.
@@ -13634,6 +13647,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			patcher.clearError();
 			tglSetupNoPOSH(cpsOK,adlnDetected,address,size);
+			tglNoPoshCGDisabled=!adlnDetected && checkKernelArgument("-wex-tgl-no-posh-cg");
+			tglGTWorkaroundsEnabled=!adlnDetected && tglAcceleratorRequested && !checkKernelArgument("-wex-tgl-no-gt-wa");
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLCPSColorPipeReady",cpsOK);
 			// Linux Gen12 Wa_18022495364: an INDIRECT_CTX cache invalidation,
 			// distinct from ring PIPE_CONTROL. Keep the per-context batch intact.
@@ -16368,7 +16383,10 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
  }
  tglHost.startingOwner=nullptr;
 	tglObserveAccelerator(that, 2, true, result, reinterpret_cast<uintptr_t>(provider));
-	if (result) tglCoherencyApplyBar(that); // #321: donor PAT/MOCS are programmed by now
+	if (result) {
+		tglCoherencyApplyBar(that); // #321: donor PAT/MOCS are programmed by now
+		tglGTWorkaroundsApplyBar(that);
+	}
 	tglRecordStartOrder(6,that,9,0,0,result);
 	SYSLOG("igfx", "TGL accelerator start returned %d", result);
 	if(result && callbackXE->adlnDetected && checkKernelArgument("-wex-adln-kernel-ctx"))adlnRunKernelContextTrial(that);
@@ -17259,6 +17277,34 @@ static void tglCoherencyApplyBar(void *owner) {
  tglHangPreStopNativeWake(owner,false,7);
  tglCoherencyPublish(r);
 }
+static uint32_t tglGTWorkaroundApplies;
+static void tglGTWorkaroundsPublish(const TGLGTWorkarounds::Result &r) {
+ if (!r.qualified) return;
+ if (r.dfrApplied || r.vdboxApplied || r.engineWrites) ++tglGTWorkaroundApplies;
+ auto root=IORegistryEntry::getRegistryRoot();
+ const bool ready=r.dfrVerified && (!checkKernelArgument("-wex-tgl-no-gt-wa"));
+ root->setProperty("TGLGTWorkaroundsReady",ready);
+ root->setProperty("TGLGTWorkaroundsApplies",tglGTWorkaroundApplies,32);
+ uint32_t st[6] {r.dfrBefore,r.dfrAfter,r.vdboxBefore,r.vdboxAfter,r.engineWrites,
+  (r.dfrApplied?1U:0U)|(r.dfrVerified?2U:0U)|(r.vdboxApplied?4U:0U)|(r.vdboxVerified?8U:0U)};
+ root->setProperty("TGLGTWorkaroundsState",st,sizeof(st));
+}
+static void tglGTWorkaroundsApply(TGLCSBIO &io) {
+ if (!tglGTWorkaroundsEnabled) return;
+ io.acquire();
+ TGLCoherencyIO cio{io};
+ tglGTWorkaroundsPublish(TGLGTWorkarounds::apply(cio,true,true,true));
+}
+static void tglGTWorkaroundsApplyBar(void *owner) {
+ if (!tglGTWorkaroundsEnabled || !owner || !tglHangPreStopNativeWake) return;
+ auto bar=*reinterpret_cast<volatile uint8_t **>(static_cast<uint8_t *>(owner)+0x1240);
+ if (!bar) return;
+ TGLCoherencyBarIO cio{bar};
+ tglHangPreStopNativeWake(owner,true,7);
+ const auto r=TGLGTWorkarounds::apply(cio,true,true,true);
+ tglHangPreStopNativeWake(owner,false,7);
+ tglGTWorkaroundsPublish(r);
+}
 bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,unsigned engine) {
  const bool ok=FunctionCast(wrapTGLCSBInit,callbackXE->orgTGLCSBInit)(streamer,owner,loop,scheduler,engine);
  if (ok) {
@@ -17269,6 +17315,7 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
   e.streamer=streamer;
   TGLCSB::prepareDeferredWake(e.state,io,*reinterpret_cast<uint32_t *>(io.streamer+0x1C04),e.hardwareReady);
   tglCoherencyApply(io); // #321: donor PAT/MOCS are in place after init
+  tglGTWorkaroundsApply(io);
  }
  return ok;
 }
@@ -17282,6 +17329,7 @@ void XE::wrapTGLCSBWake(void *streamer) {
  e.streamer=streamer;
  TGLCSB::prepareDeferredWake(e.state,io,*reinterpret_cast<uint32_t *>(io.streamer+0x1C04),e.hardwareReady);
  tglCoherencyApply(io); // #321: re-apply after wake (GT registers may have reset)
+ tglGTWorkaroundsApply(io);
 }
 // #309: LNCFCMOCS0..31 (0xB020..0xB09C) L3 cache control table. A
 // render-domain reset leaves it holding invalid values and no donor code
@@ -17327,7 +17375,7 @@ void XE::wrapTGLCSBReset(void *streamer) {
  tglCSBInitialize(streamer);
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
  tglL3CCRestore(streamer);
- { TGLCSBIO io(streamer,0);tglCoherencyApply(io); } // #321: PAT/MOCS reset with GT
+ { TGLCSBIO io(streamer,0);tglCoherencyApply(io);tglGTWorkaroundsApply(io); } // #321: PAT/MOCS + GT WAs reset with GT
 }
 void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
