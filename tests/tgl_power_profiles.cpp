@@ -20,7 +20,7 @@ int main() {
 	assert(bal.gpuMinMhz == 0 && bal.gpuMaxMhz == 0);
 
 	const auto perf = XEPM::resolvePowerProfile(XEPM::kProfilePerformance, 28000U);
-	assert(perf.pl1Mw == 35000); // known 28 W SKU: Performance may sustain PL1 at the raised ceiling
+	assert(perf.pl1Mw == 28000); // sustained PL1 stays at package TDP; 35 W is PL2
 	assert(perf.pp0Policy == 8 && perf.pp1Policy == 28);
 	assert(perf.epp == 64);
 	assert(perf.gpuMinMhz == 650 && perf.gpuMaxMhz == 0);
@@ -34,7 +34,7 @@ int main() {
 	assert(XEPM::isValidGpuMinMhz(quiet.gpuMaxMhz));
 
 	const auto gpu = XEPM::resolvePowerProfile(XEPM::kProfileGpuFocus, 28000U);
-	assert(gpu.pl1Mw == 35000);
+	assert(gpu.pl1Mw == 28000);
 	assert(gpu.pp0Policy == 2 && gpu.pp1Policy == 31);
 	assert(gpu.epp == 160);
 	assert(gpu.gpuMinMhz == 800 && gpu.gpuMaxMhz == 0);

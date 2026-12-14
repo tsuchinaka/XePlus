@@ -19,6 +19,7 @@ Update XePlus to 0.0.3 and keep XePlus-Graphics at 0.0.1.
 - Publish the per-stamp timeout witness off the event-machine path, and only after accelerator start returns. The route uses `routeMultipleLong` because XeGuC also wraps `eventTimeout`; a short jump makes Lilu panic (`previous plugin had short jump type`). The prologue must match a 17-byte instruction boundary. `printf("XePlus: ...")` is what the verbose console shows. Opt out with `-wex-tgl-no-timeout-watch`.
 - Preserve the first detailed hang capture during a storm (`TGLHangStormStatus`): repeated captures with the same `IPEHR`/`INSTDONE`/context signature are counted instead of overwriting the onset snapshot, which is the only record that can name the guilty work when Apple's restart path skips every cycle with `no channel associated with the stamp`.
 - Record the accelerator's per-stamp timeout call (`TGLTimeoutWatchStatus`, `TGLTimeoutWatchReady`) on the already-qualified donor bounds. The native channel is returned unchanged; the receipt shows which stamp index was asked to time out and whether a channel was returned, making a skipped restart attributable.
+- Cap sustained PL1 at package TDP in every profile, including Performance and GPU Focus (28 W on the i3-1115G4). Linux RAPL on this SKU (`turbostat`, 2026-12-14) holds PL1 at 15 W for 28 s and allows 35 W only as the ~2.4 ms PL2 burst; the previous raise of sustained PL1 to the 35 W ceiling is removed. The manual sysctl ceiling stays 35 W.
 
 ### Added
 
