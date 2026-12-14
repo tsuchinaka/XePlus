@@ -120,6 +120,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_hang_refs.hpp"
 #include "kern_tgl_hang_pending.hpp"
 #include "kern_tgl_hang_detail.hpp"
+#include "kern_tgl_hang_storm.hpp"
 #include "kern_tgl_hang_ggtt.hpp"
 #include "kern_tgl_hang_prestop.hpp"
 #include "kern_tgl_same_tail.hpp"
@@ -17639,6 +17640,24 @@ void tglCaptureHangDetail(const TGLHangPending::Capture &pending,const uint8_t *
  // Keep this experiment on the admitted Tahoe kernel family. No additional
  // MMIO, native virtual calls, mappings, cache operations or success-path work.
  if(!tglHangDetailKernel())return;
+ // Repeated hangs with the same IPEHR/INSTDONE are a storm. Apple's restart
+ // path can skip every one of them (no channel associated with the stamp), so
+ // the first detailed capture is the only one that can name the onset work;
+ // later repeats are counted but must not overwrite it.
+ static TGLHangStorm::State storm{};
+ static uint32_t stormSuppressed{};
+ uint64_t nowNs {};tglHostClock(&nowNs);
+ const auto stormSignal=TGLHangStorm::signature(TGLHangPending::u32(regs+0x7c),
+  TGLHangPending::u32(regs+0x20),(TGLHangPending::u32(regs+0xac)>>5)&2047,
+  static_cast<uint32_t>(pending.q[6]));
+ const auto stormAction=TGLHangStorm::next(storm,stormSignal,nowNs);
+ if(stormAction==TGLHangStorm::Action::Repeat && stormSuppressed!=UINT32_MAX)++stormSuppressed;
+ {
+  uint64_t status[8] {TGLHangStorm::Schema,static_cast<uint64_t>(stormAction),storm.count,
+   storm.repeats,stormSuppressed,storm.firstNs,storm.lastNs,storm.signature};
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLHangStormStatus",status,sizeof(status));
+ }
+ if(stormAction==TGLHangStorm::Action::Repeat)return;
  uint64_t status[4] {1,sizeof(TGLHangDetail::Capture),1,0};
  auto root=IORegistryEntry::getRegistryRoot();
  auto c=static_cast<TGLHangDetail::Capture *>(IOMalloc(sizeof(TGLHangDetail::Capture)));

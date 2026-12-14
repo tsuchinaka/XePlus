@@ -466,3 +466,12 @@ pattern is rewritten per call and the combo PLL address table selects a slot
 from runtime state, so both remain automatic. The DEBUG frame budget is the
 separate `boot_stack_limits` / `tools/build.py` check. This source check does
 not install patches or qualify hardware.
+
+`tgl_hang_storm` pins the bounded storm state machine used by the failure-only
+hang capture. A repeated hang signature (IPEHR, INSTDONE, hardware ID, context
+ID) inside the window is counted but does not overwrite the first detailed
+capture, which is the only snapshot that can name the onset work. A different
+signature, a quiet window, an unknown record and a backwards clock each have an
+independent expectation; counting saturates instead of wrapping. This is a CPU
+policy check: it does not execute the hang callback, change restart behavior or
+recover a wedged engine.
