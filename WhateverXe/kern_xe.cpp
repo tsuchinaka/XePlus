@@ -19,6 +19,7 @@
 #include "kern_xelp_os.hpp"
 #include "kern_xelp_call_target.hpp"
 #include "kern_tgl_vdenc.hpp"
+#include "kern_tglva_pitch_fix_policy.hpp"
 #include "kern_tgl_hang_wake_fix.hpp"
 #include "kern_display13_coherency.hpp"
 #include "kern_xelp_native_placement.hpp"
@@ -1152,6 +1153,63 @@ static void installTGLVDEnc(KernelPatcher &patcher,size_t index,mach_vm_address_
     }
     IORegistryEntry::getRegistryRoot()->setProperty("TGLVDEncReady",ready);
     patcher.clearError();
+}
+
+static mach_vm_address_t orgTGLVAPatchCodechal;
+static bool tglVAPitchFixReady;
+static uint64_t tglVAPitchFixHits;
+static bool tglVAPitchFixSerializeHits(void *, void *, OSSerialize *serializer) {
+    const uint64_t count = __atomic_load_n(&tglVAPitchFixHits, __ATOMIC_RELAXED);
+    auto *num = OSNumber::withNumber(count, 64);
+    if (!num) return false;
+    const bool ok = num->serialize(serializer);
+    num->release();
+    return ok;
+}
+static void wrapTGLVAPatchCodechal(void *context, void *stream, uint32_t *token) {
+    if (LIKELY(tglVAPitchFixReady && context && token)) {
+        uintptr_t sidebandEnd = 0;
+        memcpy(&sidebandEnd,
+            static_cast<const uint8_t *>(context) + TGLVAPitchFixPolicy::SidebandEndOffset,
+            sizeof(sidebandEnd));
+        const uint32_t fixed = TGLVAPitchFixPolicy::sanitizeSidebandPatchList(token, sidebandEnd);
+        if (fixed != 0U)
+            __atomic_fetch_add(&tglVAPitchFixHits, static_cast<uint64_t>(fixed), __ATOMIC_RELAXED);
+    }
+    FunctionCast(wrapTGLVAPatchCodechal, orgTGLVAPatchCodechal)(context, stream, token);
+}
+static __attribute__((noinline)) void installTGLVAPitchFix(
+        KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+    auto *root = IORegistryEntry::getRegistryRoot();
+    const bool requested = checkKernelArgument("-wex-tglva-pitch-fix");
+    if (root) root->setProperty("WEXTGLVAPitchFixRequested", requested);
+    bool ready = false;
+    if (requested) {
+        const auto sym = patcher.solveSymbol<mach_vm_address_t>(
+            index, TGLVAPitchFixPolicy::PatchSymbol, address, size);
+        patcher.clearError();
+        if (sym >= address &&
+            TGLVAPitchFixPolicy::matchesPatchFunction(
+                reinterpret_cast<const uint8_t *>(address), size, sym - address)) {
+            KernelPatcher::RouteRequest route {
+                TGLVAPitchFixPolicy::PatchSymbol, wrapTGLVAPatchCodechal, orgTGLVAPatchCodechal
+            };
+            ready = patcher.routeMultiple(index, &route, 1, address, size) &&
+                orgTGLVAPatchCodechal != 0;
+            patcher.clearError();
+        }
+    }
+    tglVAPitchFixReady = ready;
+    if (root) {
+        root->setProperty("WEXTGLVAPitchFixReady", ready);
+        if (ready) {
+            if (auto *ser = OSSerializer::forTarget(nullptr, tglVAPitchFixSerializeHits)) {
+                root->setProperty("WEXTGLVAPitchFixHits", ser);
+                ser->release();
+            }
+        }
+    }
+    SYSLOG("igfx", "tglva-pitch-fix req=%d ready=%d", requested ? 1 : 0, ready ? 1 : 0);
 }
 
 // One diagnostic allocation on the real kernel task, after native start has
@@ -12998,6 +13056,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
             IORegistryEntry::getRegistryRoot()->setProperty("TGLHeapDepthResolveReady",heapDepthReady);
             const bool pushWaitReady=installTGLSchedulerPush(patcher,index,address,size);
             installTGLVDEnc(patcher,index,address,size);
+            installTGLVAPitchFix(patcher,index,address,size);
             // A deferred render must be submitted before the copy decoder reads
             // its resource events. Native fill and buffer-copy tokens already
             // replay here; texture-copy otherwise does so only for CCS/dirty

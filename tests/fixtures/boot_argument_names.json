@@ -169,5 +169,6 @@
   "-wex-edp-fix-training": [],
   "-wex-edp-optional-rate": [],
   "-wex-edp-wake-cycle": [],
-  "-wex-edp-full-cycle": []
+  "-wex-edp-full-cycle": [],
+  "-wex-tglva-pitch-fix": []
 }
