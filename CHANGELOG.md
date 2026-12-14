@@ -17,6 +17,7 @@ Update XePlus to 0.0.3 and keep XePlus-Graphics at 0.0.1.
 - Admit VCS2-only Tiger Lake GT1 SKUs (`media mask 0x04`, `#317`) in `decodeSmallGT` while preserving desktop Alder Lake-S VCS0 requirements.
 - Keep immutable framebuffer patch tables in static storage (`#334`, informed by upstream WhateverXe). Patch bytes are unchanged; the DEBUG installer frame stays inside its kernel stack budget.
 - Preserve the first detailed hang capture during a storm (`TGLHangStormStatus`): repeated captures with the same `IPEHR`/`INSTDONE`/context signature are counted instead of overwriting the onset snapshot, which is the only record that can name the guilty work when Apple's restart path skips every cycle with `no channel associated with the stamp`.
+- Record the accelerator's per-stamp timeout call (`TGLTimeoutWatchStatus`, `TGLTimeoutWatchReady`) on the already-qualified donor bounds. The native channel is returned unchanged; the receipt shows which stamp index was asked to time out and whether a channel was returned, making a skipped restart attributable.
 
 ### Added
 

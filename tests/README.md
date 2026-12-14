@@ -475,3 +475,10 @@ signature, a quiet window, an unknown record and a backwards clock each have an
 independent expectation; counting saturates instead of wrapping. This is a CPU
 policy check: it does not execute the hang callback, change restart behavior or
 recover a wedged engine.
+
+`tgl_timeout_watch` pins the ring that records the accelerator's per-stamp
+timeout call: sequence order, wrap, a null channel result, a negative index and
+saturating count. Production only wraps `IGAccelEventMachine::eventTimeout` on
+the already-qualified donor bounds and publishes `TGLTimeoutWatchStatus`; it
+returns the native channel unchanged and makes no reset decision. The record
+shows whether a skipped restart ever had a channel to restart.

@@ -111,6 +111,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_noposh.hpp"
 #include "kern_tgl_gsync.hpp"
 #include "kern_tgl_progress.hpp"
+#include "kern_tgl_timeout_watch.hpp"
 #include "kern_tgl_rpcs.hpp"
 #include "kern_tgl_vm.hpp"
 #include "kern_tgl_ppgtt.hpp"
@@ -403,7 +404,26 @@ bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
 
 namespace {
 mach_vm_address_t orgTGLCheckProgress {}, tglEventTimeoutStart {}, tglEventTimeoutEnd {};
+mach_vm_address_t orgTGLEventTimeout {};
+TGLTimeoutWatch::State tglTimeoutState {};
 uint32_t tglProgressGiveUps {};
+// Native timeout selection is the gate before restart_channel. It is not
+// changed here: the wrapper only records which stamp index was asked for and
+// whether a channel was returned, so a skipped restart becomes attributable.
+void *wrapTGLEventTimeout(void *machine,int32_t index) {
+	auto org=reinterpret_cast<void *(*)(void *,int32_t)>(orgTGLEventTimeout);
+	uint64_t ticks {};clock_get_uptime(&ticks);
+	uint64_t ns {};absolutetime_to_nanoseconds(ticks,&ns);
+	void *result=org ? org(machine,index) : nullptr;
+	TGLTimeoutWatch::note(tglTimeoutState,ns,index,result!=nullptr);
+	const auto n=tglTimeoutState.count;
+	if(n<=16 || !(n&7)) {
+		uint64_t out[2+TGLTimeoutWatch::Slots*2] {};
+		TGLTimeoutWatch::publish(tglTimeoutState,out);
+		IORegistryEntry::getRegistryRoot()->setProperty("TGLTimeoutWatchStatus",out,sizeof(out));
+	}
+	return result;
+}
 bool wrapTGLCheckProgress(void *scheduler, unsigned type) {
  auto org=reinterpret_cast<bool (*)(void *, unsigned)>(orgTGLCheckProgress);
  const auto ret=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
@@ -446,13 +466,20 @@ __attribute__((noinline)) void tglInstallProgressWatch(KernelPatcher &patcher,si
   !memcmp(reinterpret_cast<void *>(site),entry,sizeof(entry)) &&
   !memcmp(reinterpret_cast<void *>(site+TGLProgress::IterationLimitSiteOffset),limit,sizeof(limit));
  patcher.clearError();
+ bool timeoutWatch=false;
  if(ready) {
   tglEventTimeoutStart=ev;
   tglEventTimeoutEnd=ev+0x1fe;
   KernelPatcher::RouteRequest hook[] {{symbol,reinterpret_cast<mach_vm_address_t>(wrapTGLCheckProgress),orgTGLCheckProgress}};
   ready=patcher.routeMultiple(index,hook,1,address,size);
   patcher.clearError();
+  if(ready) {
+   KernelPatcher::RouteRequest timeoutHook[] {{timeout,reinterpret_cast<mach_vm_address_t>(wrapTGLEventTimeout),orgTGLEventTimeout}};
+   timeoutWatch=patcher.routeMultiple(index,timeoutHook,1,address,size);
+   patcher.clearError();
+  }
  }
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLTimeoutWatchReady",timeoutWatch);
  IORegistryEntry::getRegistryRoot()->setProperty("TGLProgressWatchReady",ready);
 }
 }
