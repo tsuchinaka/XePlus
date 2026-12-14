@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Lift the `TGLPowerSample` diagnostic read cap from 512 samples per boot to `0x7FFFFFFF` so XeMenuBar's GPU TOP card and continuous RC6/busy polling keep working past the first few minutes. The sampler still reads only the always-accessible mirror registers and keeps its monotonic read counter.
+
 ## 0.0.4
 
 Update XePlus to 0.0.4 (based on WhateverXe 0.9.0) and update XePlus-Graphics to 0.0.2.

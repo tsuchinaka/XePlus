@@ -1058,8 +1058,11 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
 // always-accessible power/mirror range; do not acquire forcewake or write MMIO.
 // Linux v6.12: GEN12_RPSTAT1[19:11] * 50/3 MHz; RC6 ticks are 1280 ns.
 // Schema: revision, valid, ns, RPSTAT1, RC6, Apple active counter, Apple freq,
-// requested/boost metadata, GuC/residency flags, read number. Limit 512 per boot.
+// requested/boost metadata, GuC/residency flags, read number.
 // Schema 285 appends callback calls/answers, last encoded request, and RP caps.
+// XeMenuBar GPU TOP polls TGLPowerSample continuously; the old 512-read cap
+// exhausted within minutes. Keep the monotonic read counter but serve far more
+// than any interactive reporter needs (the MMIO set stays the safe mirror range).
 bool tglPowerSerialize(void *target,void *,OSSerialize *serializer) {
  static uint32_t reads=0;
  uint64_t q[16] {285};
@@ -1068,7 +1071,7 @@ bool tglPowerSerialize(void *target,void *,OSSerialize *serializer) {
  q[14]=__atomic_load_n(&tglHostRPSLast,__ATOMIC_RELAXED);
  q[15]=__atomic_load_n(&tglHostRPSCap,__ATOMIC_RELAXED);
  q[11]=__atomic_fetch_add(&reads,1U,__ATOMIC_RELAXED);
- if(target && q[11]<512) {
+ if(target && q[11]<0x7FFFFFFFU) {
   auto ctl=static_cast<uint8_t *>(target);
   auto access=*reinterpret_cast<uint8_t **>(ctl+0xc40);
   if(access && *reinterpret_cast<uint32_t *>(access+0x60)>=0x146000) {
