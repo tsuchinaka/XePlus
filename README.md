@@ -24,8 +24,6 @@ A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7` base, rele
 | **Internal eDP & Audio (`ALC236` `alcid=55`)** | Partial | `1366x768 @ 60 Hz` internal panel and analog audio work; post-S3 eDP backlight PWM restore (`0xC8254`/`0xC8250`) and HDMI/DP audio (`TGLHDMIAudioReady`) added, S3 sleep recovery & external displays pending re-test. |
 | **Hardware Video Decode** | Working | VDBox hardware decode active under `XeGuC` (`TGLVDEncReady=Yes`). |
 | **Safari / WebKit WebGL On-Screen** | Broken | `WebKit.GPU` renders WebGL into `IOSurface`s (`takeSnapshot` works), but UIProcess (`RemoteLayerBackingStoreProperties::applyBackingStoreToNode`) clears the WebGL `<WKCompositingLayer>` (`_web_clearContents`) every frame, leaving CSS background visible. |
-| **Wi-Fi (`Real88WiFi` `RTL8822CE` + `Real88Connect`)** | Working | 5 GHz 802.11ac STA + DHCP + `Real88Connect.app` cached reconnect; `AWDL` / `AirDrop` TX remains incomplete. |
-| **Bluetooth (`Real88BT` `0BDA:B00C`)** | Broken | `Real88BT.kext` does not load in kernel on this machine (`Bluetooth Off`, `bluetoothd` fault loop). Keep `bluetoothd` enabled to avoid a `~20 MB/min` `coreaudiod` leak. |
 | **Other Intel iGPUs (`9A49`, ADL, RPL)** | Untested | Guarded upstream `WhateverXe` support preserved, not hardware-verified in this fork. |
 
 ### Recent fixes (2026-12-13)
