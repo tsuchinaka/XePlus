@@ -16408,6 +16408,39 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 		if (!that->getProperty("IOGVAXDecode"))
 			that->setProperty("IOGVAXDecode", "2");
 		IORegistryEntry::getRegistryRoot()->setProperty("TGLVP9DecodeReady", true);
+		// VP9 capability dictionary mirroring IOGVAHEVCDecodeCapabilities'
+		// shape. VideoToolbox matching consults the caps key for hardware
+		// decode advertisement: measured 2026-12-14 that IOGVAXDecode alone
+		// still leaves VTIsHardwareDecodeSupported(VP9)=false and session
+		// creation failing -12906 before any AVD call. Profiles 0 (8-bit
+		// 4:2:0) and 2 (10-bit 4:2:0) only, level 186 (6.2 in HEVC units).
+		// The VA driver still has no VP9 context, so sessions may still
+		// fail downstream — this publishes advertisement only.
+		if (!that->getProperty("IOGVAVP9Decode")) {
+			auto level=OSNumber::withNumber(186ULL,32);
+			auto detail0=level ? OSDictionary::withCapacity(1) : nullptr;
+			auto detail2=level ? OSDictionary::withCapacity(1) : nullptr;
+			auto perProfile=OSDictionary::withCapacity(2);
+			auto profiles=OSArray::withCapacity(2);
+			auto caps=OSDictionary::withCapacity(2);
+			auto p0=OSNumber::withNumber(0ULL,32);
+			auto p2=OSNumber::withNumber(2ULL,32);
+			const bool capsOk=level && detail0 && detail2 && perProfile && profiles && caps && p0 && p2 &&
+				detail0->setObject("VTMaxDecodeLevel",level) &&
+				detail2->setObject("VTMaxDecodeLevel",level) &&
+				perProfile->setObject("0",detail0) &&
+				perProfile->setObject("2",detail2) &&
+				profiles->setObject(p0) &&
+				profiles->setObject(p2) &&
+				caps->setObject("VTPerProfileDetails",perProfile) &&
+				caps->setObject("VTSupportedProfileArray",profiles) &&
+				that->setProperty("IOGVAVP9DecodeCapabilities",caps) &&
+				that->setProperty("IOGVAVP9Decode","2");
+			OSSafeReleaseNULL(p2);OSSafeReleaseNULL(p0);OSSafeReleaseNULL(caps);
+			OSSafeReleaseNULL(profiles);OSSafeReleaseNULL(perProfile);
+			OSSafeReleaseNULL(detail2);OSSafeReleaseNULL(detail0);OSSafeReleaseNULL(level);
+			if(capsOk)SYSLOG("igfx","TGL VP9 decode capabilities published (profiles 0,2)");
+		}
 	}
 
 	if (!tglBlitScratchSize || (*tglBlitScratchSize!=0xD240 && *tglBlitScratchSize!=0xE000)) {
