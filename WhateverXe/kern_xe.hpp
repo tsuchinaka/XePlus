@@ -33,6 +33,8 @@
 #include "kern_xelp_donor.hpp"
 #include "kern_xelp_display_contract.hpp"
 #include "kern_xelp_link_requirements.hpp"
+#include "kern_tgl_edp_training.hpp"
+#include "kern_tgl_edp_wake.hpp"
 
 #include "kern_dvmt.hpp"
 #include <Headers/kern_patcher.hpp>
@@ -548,6 +550,17 @@ private:
 	mach_vm_address_t orgTGLScanoutAllocate {}, orgTGLScanoutSetup {}, orgTGLPlaneUpdate {}, orgTGLAperture {};
 	mach_vm_address_t orgTGLPlaneSetup {}, orgTGLColorMode {}, orgTGLPixelInfo {};
 	mach_vm_address_t orgTGLModeTiming {};
+	mach_vm_address_t orgTGLSetupTimings {}, orgTGLHWSetMode {};
+	mach_vm_address_t tglCRTCTimingAddress {};
+	bool tglTimingRepairReady {false};
+	__attribute__((noinline)) void installTGLTimingRepair(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+	static bool tglTimingUsable(const uint8_t *);
+	static bool tglRepairTiming(void *, IOService *, uint8_t *);
+	static bool tglInternalTiming(const void *);
+	static void tglResetEDPLink(void *, void *, void *);
+	static void tglPrepareInternalModeSet(void *, void *, void *, const void *);
+	static uint32_t wrapTGLSetupTimings(void *, IOService *, void *, void *, void *);
+	static uint32_t wrapTGLHWSetMode(void *, IOService *, void *, const void *);
 	mach_vm_address_t orgTGLRetainedMode {}, tglRetainedModeCaller {};
 	static bool selectTGLBootDepth(bool update, void *controller, void *fb, void *path, void *params, const void *timing, void *scaler);
 	static bool wrapTGLRetainedMode(void *, void *, void *, void *, const void *, void *);
@@ -578,6 +591,7 @@ private:
 	static bool prepareDisplay12RGBMode(void *controller,void *path,uint32_t *mode,bool retained);
 	static uint32_t tglPanelDepthPort(void *port);
 	static void wrapTGLModeTiming(void *controller,void *fb,void *timing);
+	TGLEDPTraining::State tglEDPTraining {};
 	mach_vm_address_t orgTGLGamma10 {}, orgTGLRegisterWrite {}, orgTGLFastRegisterWrite {};
 	static void wrapTGLGamma10(void *path, void *transaction, uint32_t control);
 	static void wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value);

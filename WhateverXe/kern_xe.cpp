@@ -14832,6 +14832,9 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				const bool routed = patcher.routeMultiple(index, observations, arrsize(observations), address, size);
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRoutePathObservations", routed);
 				patcher.clearError();
+				TGLEDPTraining::configureOptionalRate(
+					checkKernelArgument("-wex-edp-optional-rate") && routed && orgTGLReadAUX && orgTGLWriteAUX,
+					&tglActive, &tglObservationController, &firmwarePorts, &xeProfile, &orgTGLReadAUX, &orgTGLWriteAUX);
     if(auxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX){
      KernelPatcher::RouteRequest route(names[2],wrapTGLI2CAUX,orgTGLI2CAUX);
      tglBootstrapAUXReady=patcher.routeMultiple(index,&route,1,address,size);
@@ -15418,6 +15421,33 @@ uint32_t XE::wrapDisplay13PanelPower(void *controller,uint32_t state) {
 }
 
 // Shared exact-donor panel corrections; physical adapters own admission.
+__attribute__((noinline)) void XE::installTGLTimingRepair(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	if (!tglActive || display13FramebufferRequested || XELP::displayAdapter(xeProfile.family) != XELP::DisplayAdapter::TGL) return;
+	// Firmware handoff or wake can leave IODetailedTimingInformationV2 zeroed so SetupTimings
+	// faults dividing by hTotal*vTotal; also lets hwSetMode tear down stale eDP link state.
+	static const char *const setTimings = "__ZN31AppleIntelFramebufferController12SetupTimingsEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2P10CRTCParams";
+	static const char *const crtcTiming = "__ZN31AppleIntelFramebufferController35hwCRTCToIODetailedTimingInformationEP21AppleIntelFramebufferP29IODetailedTimingInformationV2";
+	static const char *const setMode    = "__ZN31AppleIntelFramebufferController9hwSetModeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2";
+	static const uint8_t setupEntry[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x48,0xFF};
+	static const uint8_t modeEntry[]  {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC};
+	const auto setupFn = patcher.solveSymbol(index, setTimings, address, size);
+	const auto crtcFn  = patcher.solveSymbol(index, crtcTiming, address, size);
+	const auto modeFn  = patcher.solveSymbol(index, setMode, address, size);
+	const bool known = size > 0x50420 && setupFn == address + 0x4E5E4 && crtcFn == address + 0x49D46 &&
+		modeFn == address + 0x4F9D4 &&
+		!memcmp(reinterpret_cast<void *>(setupFn), setupEntry, sizeof(setupEntry)) &&
+		!memcmp(reinterpret_cast<void *>(crtcFn), setupEntry, sizeof(setupEntry)) &&
+		!memcmp(reinterpret_cast<void *>(modeFn), modeEntry, sizeof(modeEntry));
+	KernelPatcher::RouteRequest timingRoutes[] {
+		{setTimings, wrapTGLSetupTimings, orgTGLSetupTimings},
+		{setMode, wrapTGLHWSetMode, orgTGLHWSetMode}
+	};
+	tglTimingRepairReady = known && patcher.routeMultiple(index, timingRoutes, 2, address, size);
+	if (tglTimingRepairReady) tglCRTCTimingAddress = crtcFn;
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXSetupTimingsReady", tglTimingRepairReady);
+	patcher.clearError();
+}
+
 void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
 			{
 				// getDPCDInfo stores MAX_LANE_COUNT bit7 at port+0x10,
@@ -15578,6 +15608,18 @@ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPTranscoderReady",ready);
 				patcher.clearError();
 			}
+	installTGLTimingRepair(patcher, index, address, size);
+	if (tglActive && !display13FramebufferRequested &&
+		XELP::displayAdapter(xeProfile.family) == XELP::DisplayAdapter::TGL &&
+		XELP::PanelPower::nativePPS0(firmwarePorts, xeProfile.family)) {
+		TGLEDPTraining::Host host;
+		host.active = &tglActive;
+		host.observationController = &tglObservationController;
+		host.orgRegisterRead = &orgTGLRegisterRead;
+		host.ports = &firmwarePorts;
+		host.adlsLightUp = orgADLSLightUpEDP;
+		TGLEDPTraining::install(tglEDPTraining, patcher, index, address, size, host);
+	}
 }
 
 // Retain hwSetPanelPowerConfig's caller-serialization contract. The wrapper
@@ -19284,6 +19326,13 @@ uint32_t XE::wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint3
 	return result;
 }
 
+// Active internal panel dimensions captured from base EDID, used to distinguish internal eDP
+// modesets from external displays during wake teardown.
+static uint32_t tglPanelActiveWidth, tglPanelActiveHeight;
+static uint32_t tglPanelModeSets;
+static uint64_t tglPanelResetStamp;
+static bool tglPanelSawDisable;
+
 uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t *data, uint32_t length) {
 	tglAUXRecord(port, 4, false, 0, address, offset);
 	const auto result = FunctionCast(wrapTGLEDID, callbackXE->orgTGLEDID)(port, address, offset, data, length);
@@ -19296,6 +19345,16 @@ uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t 
 		snprintf(key, sizeof(key), "TGLWEGPort%uEDIDRead", config[0]);
 		IORegistryEntry::getRegistryRoot()->setProperty(key, values, sizeof(values));
 		if (result == 0 && data && offset == 0 && length >= 128) {
+			const bool panel = config[2] == 0 && (!callbackXE->firmwarePorts.valid() ? config[0] == 0 :
+				(callbackXE->firmwarePorts.panel.valid ? config[0] == callbackXE->firmwarePorts.panel.ddi : config[0] == 0));
+			if (panel) {
+				const uint32_t w = data[0x38] | (static_cast<uint32_t>(data[0x3A] & 0xF0) << 4);
+				const uint32_t h = data[0x3B] | (static_cast<uint32_t>(data[0x3D] & 0xF0) << 4);
+				if (w && h) {
+					tglPanelActiveWidth = w;
+					tglPanelActiveHeight = h;
+				}
+			}
 			snprintf(key, sizeof(key), "TGLWEGPort%uEDIDBase", config[0]);
 			IORegistryEntry::getRegistryRoot()->setProperty(key, data, 128);
 		}
@@ -20762,6 +20821,12 @@ bool XE::wrapTGLAllocateResources(void *fb) {
 void XE::wrapTGLFBDisable(void *fb, bool flag) {
 	auto caller = __builtin_return_address(0);
 	tglObserveResource(fb, nullptr, 3, false, 0, flag, 0, caller);
+	if (fb && callbackXE->tglActive && callbackXE->tglObservationController) {
+		auto ctl = *reinterpret_cast<uint8_t *const *>(static_cast<const uint8_t *>(fb) + 0x1D0);
+		if (ctl == callbackXE->tglObservationController &&
+			fb == *reinterpret_cast<void *const *>(ctl + 0xD60))
+			tglPanelSawDisable = true;
+	}
 	FunctionCast(wrapTGLFBDisable, callbackXE->orgTGLFBDisable)(fb, flag);
 	tglObserveResource(fb, nullptr, 3, true, 0, flag, 0, caller);
 }
@@ -21059,6 +21124,67 @@ uint32_t XE::wrapTGLLightUpDP(void *controller, void *fb, void *path, const void
 	tglObservePath(nullptr, path, 3, true, r, 0, caller);
 	tglDPCDPublish();
 	return r;
+}
+
+bool XE::tglTimingUsable(const uint8_t *t) {
+	return TGLEDPWake::timingUsable(t);
+}
+
+bool XE::tglRepairTiming(void *controller, IOService *fb, uint8_t *t) {
+	if (tglTimingUsable(t)) return true;
+	if (!t) return false;
+	static int repairAttempts = 0;
+	if (++repairAttempts > 64) return false;
+	if (!fb || !callbackXE->tglCRTCTimingAddress) return false;
+	using TGLCRTCTimingFunction = uint32_t (*)(void *, IOService *, void *);
+	reinterpret_cast<TGLCRTCTimingFunction>(callbackXE->tglCRTCTimingAddress)(controller, fb, t);
+	const bool repaired = tglTimingUsable(t);
+	if (repaired) TGLEDPWake::clampVerticalSync(t);
+	return repaired;
+}
+
+bool XE::tglInternalTiming(const void *t) {
+	return TGLEDPWake::matchesPanelTiming(t, tglPanelActiveWidth, tglPanelActiveHeight);
+}
+
+// Sleep drops the panel side of the link while the donor keeps DDI/transcoder registers
+// marked enabled, causing wake link training to fail with 0xe00002bc. Tear down the active
+// internal link via the donor's own disableDisplay before hwSetMode reprograms it.
+void XE::tglResetEDPLink(void *controller, void *fb, void *path) {
+	auto s = callbackXE;
+	if (!controller || !fb || !path || !s->orgTGLDisableDisplay) return;
+	uint64_t uptime = 0, ns = 0;
+	clock_get_uptime(&uptime);
+	absolutetime_to_nanoseconds(uptime, &ns);
+	if (tglPanelResetStamp && ns - tglPanelResetStamp < 100000000ULL) return;
+	tglPanelResetStamp = ns;
+	wrapTGLDisableDisplay(controller, fb, path, 0);
+	tglPanelSawDisable = false;
+	tglTransitionRecord(88, true, path, 0x60400, 0, 0x00040300);
+}
+
+void XE::tglPrepareInternalModeSet(void *controller, void *fb, void *path, const void *timing) {
+	if (!controller || controller != callbackXE->tglObservationController || !callbackXE->tglActive) return;
+	if (!TGLEDPWake::shouldResetLinkOnModeSet(tglPanelModeSets, tglPanelSawDisable, timing,
+		tglPanelActiveWidth, tglPanelActiveHeight)) return;
+	tglResetEDPLink(controller, fb, path);
+}
+
+uint32_t XE::wrapTGLSetupTimings(void *controller, IOService *fb, void *path, void *timing, void *params) {
+	if (!tglRepairTiming(controller, fb, static_cast<uint8_t *>(timing))) return kIOReturnUnsupported;
+	return FunctionCast(wrapTGLSetupTimings, callbackXE->orgTGLSetupTimings)(controller, fb, path, timing, params);
+}
+
+uint32_t XE::wrapTGLHWSetMode(void *controller, IOService *fb, void *path, const void *timing) {
+	if (!tglRepairTiming(controller, fb, const_cast<uint8_t *>(static_cast<const uint8_t *>(timing))))
+		return kIOReturnUnsupported;
+	tglPrepareInternalModeSet(controller, fb, path, timing);
+	const auto result = FunctionCast(wrapTGLHWSetMode, callbackXE->orgTGLHWSetMode)(controller, fb, path, timing);
+	if (result == kIOReturnSuccess && tglInternalTiming(timing)) {
+		++tglPanelModeSets;
+		tglPanelSawDisable = false;
+	}
+	return result;
 }
 
 uint32_t XE::wrapTGLDisableDisplay(void *controller, void *fb, void *path, uint8_t flag) {
@@ -22077,6 +22203,7 @@ uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t l
 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, false, true, r, caller);
+	if (!r && data) TGLEDPTraining::optionalRateFixRead(port, address, data, length);
 	return r;
 }
 
@@ -22084,6 +22211,9 @@ uint32_t XE::wrapTGLWriteAUX(void *port, uint32_t address, void *data, uint32_t 
 	auto caller = __builtin_return_address(0);
 	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
+		uint32_t interceptResult = 0;
+		if (TGLEDPTraining::optionalRateTryWrite(port, address, data, length, interceptResult))
+			return interceptResult;
 		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, true, true, r, caller);

@@ -165,5 +165,9 @@
   "-wex-hdmi-edid-fallback": [],
   "-wex-diag": [],
   "-wex-no-l3cc": [],
-  "-wex-no-coherency": []
+  "-wex-no-coherency": [],
+  "-wex-edp-fix-training": [],
+  "-wex-edp-optional-rate": [],
+  "-wex-edp-wake-cycle": [],
+  "-wex-edp-full-cycle": []
 }
