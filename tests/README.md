@@ -459,3 +459,10 @@ redirect for `IntelAccelerator::gatherKeyRingData(CCS0)` to the clean epilogue.
 conservative `pointerResetWrite(11) == 0x0F0F0B0B` mask (preserving bits 15:12
 until hardware A/B). Live S0ix sleep/wake and GPU execution require hardware
 verification.
+
+`kext_full_static_tables` pins the 31 immutable patch tables in
+`processKextFull` to static storage (WhateverXe `#334`). The AUX-gate byte
+pattern is rewritten per call and the combo PLL address table selects a slot
+from runtime state, so both remain automatic. The DEBUG frame budget is the
+separate `boot_stack_limits` / `tools/build.py` check. This source check does
+not install patches or qualify hardware.

@@ -15,6 +15,7 @@ Update XePlus to 0.0.3 and keep XePlus-Graphics at 0.0.1.
 - Scale backlight PWM duty writes (`0xC8258`) to the live hardware period (`0xC8254`) when it differs from the controller target (`#325`), fixing cold-boot brightness caps without altering period registers.
 - Add surface-state no-AUX fast path in `wrapTGLSurfaceAux` (`#301`) for qualified Tiger Lake GT2/G4 targets.
 - Admit VCS2-only Tiger Lake GT1 SKUs (`media mask 0x04`, `#317`) in `decodeSmallGT` while preserving desktop Alder Lake-S VCS0 requirements.
+- Keep immutable framebuffer patch tables in static storage (`#334`, informed by upstream WhateverXe). Patch bytes are unchanged; the DEBUG installer frame stays inside its kernel stack budget.
 
 ### Added
 
