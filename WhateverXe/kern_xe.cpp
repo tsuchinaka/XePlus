@@ -407,7 +407,20 @@ mach_vm_address_t orgTGLCheckProgress {}, tglEventTimeoutStart {}, tglEventTimeo
 mach_vm_address_t orgTGLEventTimeout {};
 TGLTimeoutWatch::State tglTimeoutState {};
 thread_call_t tglTimeoutPublishCall {};
+bool tglTimeoutArmed = false;
 uint32_t tglProgressGiveUps {};
+// eventTimeout's first 17 bytes are one instruction boundary past Lilu's
+// 14-byte long jump. A shorter match would let the trampoline split
+// `sub $0x18, %rsp`.
+static const uint8_t tglEventTimeoutPrologue[17] {
+	0x55, 0x48, 0x89, 0xE5,
+	0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+	0x53, 0x48, 0x83, 0xEC, 0x18
+};
+static void tglArmTimeoutWatch() {
+	__atomic_store_n(&tglTimeoutArmed, true, __ATOMIC_RELEASE);
+	printf("XePlus: timeout watch armed\n");
+}
 // setProperty takes the registry lock. eventTimeout runs on the graphics
 // workloop during accelerator start, while that start already holds the
 // registry lock, so publishing here deadlocks the boot. The record stays in
@@ -424,9 +437,13 @@ static void tglTimeoutPublish(thread_call_param_t, thread_call_param_t) {
 }
 void *wrapTGLEventTimeout(void *machine,int32_t index) {
 	auto org=reinterpret_cast<void *(*)(void *,int32_t)>(orgTGLEventTimeout);
+	if(!org) return nullptr;
+	// Accelerator start still holds the locks this path must not take.
+	if(!__atomic_load_n(&tglTimeoutArmed,__ATOMIC_ACQUIRE))
+		return org(machine,index);
 	uint64_t ticks {};clock_get_uptime(&ticks);
 	uint64_t ns {};absolutetime_to_nanoseconds(ticks,&ns);
-	void *result=org ? org(machine,index) : nullptr;
+	void *result=org(machine,index);
 	TGLTimeoutWatch::note(tglTimeoutState,ns,index,result!=nullptr);
 	if(tglTimeoutPublishCall) thread_call_enter(tglTimeoutPublishCall);
 	return result;
@@ -469,7 +486,10 @@ __attribute__((noinline)) void tglInstallProgressWatch(KernelPatcher &patcher,si
  static const uint8_t entry[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,
   0x4C,0x8B,0x6F,0x10,0x41,0xF6,0x85,0x90,0x11,0x00,0x00,0x20};
  static const uint8_t limit[] {0x41,0x81,0xFE,0xA8,0x61,0x00,0x00};
- bool ready=site==address+0x37f7e && ev==address+0x15f22 && size>0x38042 &&
+ const bool timeoutBytes=ev==address+0x15f22 &&
+  size>0x15f22+sizeof(tglEventTimeoutPrologue) &&
+  !memcmp(reinterpret_cast<void *>(ev),tglEventTimeoutPrologue,sizeof(tglEventTimeoutPrologue));
+ bool ready=site==address+0x37f7e && size>0x38042 &&
   !memcmp(reinterpret_cast<void *>(site),entry,sizeof(entry)) &&
   !memcmp(reinterpret_cast<void *>(site+TGLProgress::IterationLimitSiteOffset),limit,sizeof(limit));
  patcher.clearError();
@@ -480,7 +500,7 @@ __attribute__((noinline)) void tglInstallProgressWatch(KernelPatcher &patcher,si
   KernelPatcher::RouteRequest hook[] {{symbol,reinterpret_cast<mach_vm_address_t>(wrapTGLCheckProgress),orgTGLCheckProgress}};
   ready=patcher.routeMultiple(index,hook,1,address,size);
   patcher.clearError();
-  if(ready) {
+  if(ready && timeoutBytes && !checkKernelArgument("-wex-tgl-no-timeout-watch")) {
    KernelPatcher::RouteRequest timeoutHook[] {{timeout,reinterpret_cast<mach_vm_address_t>(wrapTGLEventTimeout),orgTGLEventTimeout}};
    timeoutWatch=patcher.routeMultiple(index,timeoutHook,1,address,size);
    patcher.clearError();
@@ -488,6 +508,8 @@ __attribute__((noinline)) void tglInstallProgressWatch(KernelPatcher &patcher,si
     tglTimeoutPublishCall=thread_call_allocate(tglTimeoutPublish,nullptr);
   }
  }
+ printf("XePlus: progress watch %d timeout route %d prologue %d\n",
+  ready?1:0,timeoutWatch?1:0,timeoutBytes?1:0);
  IORegistryEntry::getRegistryRoot()->setProperty("TGLTimeoutWatchReady",timeoutWatch);
  IORegistryEntry::getRegistryRoot()->setProperty("TGLProgressWatchReady",ready);
 }
@@ -16406,6 +16428,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
   }
 	}
 	tglObserveAccelerator(that, 2, false, 0, reinterpret_cast<uintptr_t>(provider));
+	printf("XePlus: accelerator start\n");
 	SYSLOG("igfx", "TGL accelerator start entered");
 	bool result = FunctionCast(wrapTGLAcceleratorStart, callbackXE->orgTGLAcceleratorStart)(that, provider);
 	if (result) IORegistryEntry::getRegistryRoot()->setProperty("TGLIOSurfaceCCSAtStart",
@@ -16425,6 +16448,8 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 		tglGTWorkaroundsApplyBar(that);
 	}
 	tglRecordStartOrder(6,that,9,0,0,result);
+	printf("XePlus: accelerator start returned %d\n", result?1:0);
+	if(result) tglArmTimeoutWatch();
 	SYSLOG("igfx", "TGL accelerator start returned %d", result);
 	if(result && callbackXE->adlnDetected && checkKernelArgument("-wex-adln-kernel-ctx"))adlnRunKernelContextTrial(that);
 	return result;

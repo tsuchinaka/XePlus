@@ -8,7 +8,9 @@ This check does not execute the accelerator.
 import re
 from pathlib import Path
 
-xe = (Path(__file__).resolve().parents[1] / 'WhateverXe/kern_xe.cpp').read_text()
+root = Path(__file__).resolve().parents[1]
+xe = (root / 'WhateverXe/kern_xe.cpp').read_text()
+start = (root / 'WhateverXe/kern_start.cpp').read_text()
 m = re.search(r'void \*wrapTGLEventTimeout\(void \*machine,int32_t index\) \{', xe)
 assert m, 'wrapTGLEventTimeout missing'
 depth = 0
@@ -26,10 +28,16 @@ else:
     raise SystemExit('wrapTGLEventTimeout has no closing brace')
 
 assert 'setProperty' not in body, 'eventTimeout must not publish on its own stack'
+assert 'tglTimeoutArmed' in body, 'recording must wait until accelerator start returns'
 assert 'thread_call_enter(tglTimeoutPublishCall)' in body
-assert 'org(machine,index)' in body
+assert 'return org(machine,index)' in body
 assert 'return result' in body
-install = xe[xe.find('void tglInstallProgressWatch'):xe.find('void tglInstallProgressWatch') + 2500]
+install = xe[xe.find('void tglInstallProgressWatch'):xe.find('void tglInstallProgressWatch') + 2800]
+assert '0x55, 0x48, 0x89, 0xE5' in xe
+assert '0x48, 0x83, 0xEC, 0x18' in xe
+assert 'size>0x15f22+sizeof(tglEventTimeoutPrologue)' in install
+assert '-wex-tgl-no-timeout-watch' in install
 assert 'thread_call_allocate(tglTimeoutPublish,nullptr)' in install
-assert install.find('routeMultiple') < install.find('thread_call_allocate(tglTimeoutPublish')
+assert 'printf("XePlus: progress watch' in install
+assert 'printf("XePlus: kext init\\n")' in start
 print('tgl_timeout_watch: PASS')

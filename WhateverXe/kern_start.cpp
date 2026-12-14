@@ -39,6 +39,8 @@ PluginConfiguration ADDPR(config) {
 	KernelVersion::BigSur,
 	KernelVersion::Tahoe,
 	[]() {
+		// lilu_os_log does not appear on the -v console. printf does.
+		printf("XePlus: kext init\n");
 		host.init();
 		TGLHDMIAudio::init();
 		WEXGraphicsActivation::publish();

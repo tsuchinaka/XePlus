@@ -173,6 +173,7 @@
   "-wex-tglva-pitch-fix": [],
   "-wex-hevc-enc": [],
   "-wex-tgl-no-gt-wa": [],
+  "-wex-tgl-no-timeout-watch": [],
   "-wex-tgl-perctx-preempt": [],
   "-wex-tgl-no-posh-cg": []
 }
