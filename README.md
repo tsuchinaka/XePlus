@@ -12,6 +12,22 @@ A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.8.7` base, rele
 
 ## Status (2026-12-13)
 
+### What's Working & What's Not (HP 240 G8 — i3-1115G4 / UHD G4 `8086:9A78`, macOS Tahoe 26.7.3)
+
+| Area | Status | Notes |
+| --- | :---: | --- |
+| **3D & Metal (`AppleIntelTGLGraphics` + `impostor.dylib`)** | Working | Full Metal/OpenGL acceleration, per-GPU Metal device naming, parallel PSO compilation, Metal 14+ `attributeStride:` compat, and compute pipeline fixes (#331). |
+| **GuC 70 Scheduler & PG (`XeGuC` `-xeguc-modo3`)** | Working | GuC `70.49.5` scheduler 3 running (`erros 0`), SLPC `650–1250 MHz`, `PG_ENABLE=0x1E` (`-xeguc-pg`), and live `debug.xepm.*` / `debug.g15*` telemetry (`XeMenuBar`). |
+| **Reset Resilience & Coherency (#309, #321)** | Working | Boot/reset scanout coherency (`TGLCoherencyApplies=1`) and GuC-mode `LNCFCMOCS` record/restore hook (`TGLL3CCResetRouted=Yes`, 0 resets triggered). |
+| **Liquid Glass & CoreAnimation (`CAFilter`)** | Working | Desktop compositing stable; `CoreAnimation` `CARenderer`, `CIColorInvert`, and `CAFilter` `colorMatrix` pass on the current boot (pre-patch Photopea toolbar icons not yet re-checked on screen). |
+| **Power & Thermals (`-wex-pmg4`)** | Working | C6/C8/C10 enabled (C3/C7s disabled), PCI D3hot, and PL1 `35 W` sustained ceiling in `Performance` / `GpuFocus` profiles. |
+| **Internal eDP & Audio (`ALC236` `alcid=55`)** | Partial | `1366x768 @ 60 Hz` internal panel and analog audio work; post-S3 eDP backlight PWM restore (`0xC8254`/`0xC8250`) and HDMI/DP audio (`TGLHDMIAudioReady`) added, S3 sleep recovery & external displays pending re-test. |
+| **Hardware Video Decode** | Working | VDBox hardware decode active under `XeGuC` (`TGLVDEncReady=Yes`). |
+| **Safari / WebKit WebGL On-Screen** | Broken | `WebKit.GPU` renders WebGL into `IOSurface`s (`takeSnapshot` works), but UIProcess (`RemoteLayerBackingStoreProperties::applyBackingStoreToNode`) clears the WebGL `<WKCompositingLayer>` (`_web_clearContents`) every frame, leaving CSS background visible. |
+| **Wi-Fi (`Real88WiFi` `RTL8822CE` + `Real88Connect`)** | Working | 5 GHz 802.11ac STA + DHCP + `Real88Connect.app` cached reconnect; `AWDL` / `AirDrop` TX remains incomplete. |
+| **Bluetooth (`Real88BT` `0BDA:B00C`)** | Broken | `Real88BT.kext` does not load in kernel on this machine (`Bluetooth Off`, `bluetoothd` fault loop). Keep `bluetoothd` enabled to avoid a `~20 MB/min` `coreaudiod` leak. |
+| **Other Intel iGPUs (`9A49`, ADL, RPL)** | Untested | Guarded upstream `WhateverXe` support preserved, not hardware-verified in this fork. |
+
 Live on the HP 240 G8 (TGL-U B0, Tahoe 26.7.3) with XeGuC modo3 and the XePlus-Graphics `mtlcompute` payload:
 
 - **GPU resets no longer degrade the session:** the LNCFCMOCS L3CC table is recorded pre-reset and restored post-reset (#309), including an independent `processGPUReset` route for GuC modes (the CSB12 installer is host-scheduler-gated).
