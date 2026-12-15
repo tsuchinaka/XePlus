@@ -23,8 +23,10 @@ A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.9.0` base, rele
 | **Power & Thermals (`-wex-pmg4`)** | Working | C6/C8/C10 enabled (C3/C7s disabled), PCI D3hot, sustained PL1 capped at package TDP (`28 W` on the i3-1115G4), and on-demand GPU frequency scaling (SLPC `RPn–RP0`, RC6 gating to 0 MHz when idle) with no fixed active-frame floors. |
 | **Internal eDP & Audio (`ALC236` `alcid=55`)** | Partial | `1366x768 @ 60 Hz` internal panel and analog audio work; post-S3 eDP backlight PWM restore (`0xC8254`/`0xC8250`) and HDMI/DP audio (`TGLHDMIAudioReady`) added, S3 sleep recovery & external displays pending re-test. |
 | **Hardware Video Decode** | Working | H.264/HEVC VDBox decode active under `XeGuC` (`TGLVDEncReady=Yes`); VP9 hardware decode works on Tahoe with XePlus-Graphics 0.0.2 and `-wex-vp9` (`VTIsHardwareDecodeSupported(VP9)=true`). |
-| **Safari / WebKit WebGL On-Screen** | Broken | `WebKit.GPU` renders WebGL into `IOSurface`s (`takeSnapshot` works), but UIProcess (`RemoteLayerBackingStoreProperties::applyBackingStoreToNode`) clears the WebGL `<WKCompositingLayer>` (`_web_clearContents`) every frame, leaving CSS background visible. |
+| **Safari / WebKit WebGL On-Screen** | Working* | Requires Safari's **GPU Process: DOM Rendering** feature flag (`defaults write com.apple.Safari WebKitExperimentalUseGPUProcessForDOMRenderingEnabled -bool true`, then restart Safari). WebKit 21624.5.1.11.3's default in-process DOM backing store skips delegated WebGL layer display, leaving the canvas with only its CSS background. |
 | **Other Intel iGPUs (`9A49`, ADL, RPL)** | Untested | Guarded upstream `WhateverXe` support preserved, not hardware-verified in this fork. |
+
+> \* **Safari WebGL:** enable **Develop → Feature Flags → GPU Process: DOM Rendering** (or run the `defaults write` command above) and restart Safari. Without it, WebGL layers render off-screen (`takeSnapshot` works) but stay blank/grey on screen on this WebKit build.
 
 ### Recent fixes (2026-12-14)
 
