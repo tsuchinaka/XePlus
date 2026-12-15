@@ -23,21 +23,22 @@ int main() {
 	assert(perf.pl1Mw == 28000); // sustained PL1 stays at package TDP; 35 W is PL2
 	assert(perf.pp0Policy == 8 && perf.pp1Policy == 28);
 	assert(perf.epp == 64);
-	assert(perf.gpuMinMhz == 650 && perf.gpuMaxMhz == 0);
+	// GPU scaling is on-demand: no fixed active-frame floor or cap in any profile.
+	assert(perf.gpuMinMhz == 0 && perf.gpuMaxMhz == 0);
 	assert(XEPM::isValidGpuMinMhz(perf.gpuMinMhz));
 
 	const auto quiet = XEPM::resolvePowerProfile(XEPM::kProfileQuiet, 28000U);
 	assert(quiet.pl1Mw == 15000);
 	assert(quiet.pp0Policy == 16 && quiet.pp1Policy == 12);
 	assert(quiet.epp == 192);
-	assert(quiet.gpuMaxMhz == 750);
+	assert(quiet.gpuMinMhz == 0 && quiet.gpuMaxMhz == 0);
 	assert(XEPM::isValidGpuMinMhz(quiet.gpuMaxMhz));
 
 	const auto gpu = XEPM::resolvePowerProfile(XEPM::kProfileGpuFocus, 28000U);
 	assert(gpu.pl1Mw == 28000);
 	assert(gpu.pp0Policy == 2 && gpu.pp1Policy == 31);
 	assert(gpu.epp == 160);
-	assert(gpu.gpuMinMhz == 800 && gpu.gpuMaxMhz == 0);
+	assert(gpu.gpuMinMhz == 0 && gpu.gpuMaxMhz == 0);
 	assert(XEPM::isValidGpuMinMhz(gpu.gpuMinMhz));
 
 	// Respect lower package nominal TDP (e.g. 15 W SKU): never exceed package TDP.

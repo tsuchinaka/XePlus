@@ -514,17 +514,15 @@ inline PowerProfileSpec resolvePowerProfile(int id, uint32_t tdpMw) {
 	PowerProfileSpec spec { static_cast<int>(kRaplPl1MaxMw), kAutoPp0Policy, kAutoPp1Policy, -1, 0, 0 };
 	switch (id) {
 	case kProfilePerformance:
-		// 650 MHz active-frame floor eliminates 350->1250 MHz ramp latency on
-		// bursty WindowServer / Liquid Glass composite frames (RC6 still idles).
-		spec = { static_cast<int>(kRaplPl1MaxMw), 8, 28, 64, 650, 0 };
+		// GPU frequency stays on-demand (no fixed active-frame floor).
+		spec = { static_cast<int>(kRaplPl1MaxMw), 8, 28, 64, 0, 0 };
 		break;
 	case kProfileQuiet:
-		spec = { 15000, 16, 12, 192, 0, 750 };
+		spec = { 15000, 16, 12, 192, 0, 0 };
 		break;
 	case kProfileGpuFocus:
-		// Measured +12.6% 3D FPS under combined 3D+CPU load on 15 W shared-TDP TGL-U G4;
-		// 800 MHz active-frame floor keeps Tahoe Liquid Glass and 3D rendering fluid.
-		spec = { static_cast<int>(kRaplPl1MaxMw), 2, 31, 160, 800, 0 };
+		// GPU frequency stays on-demand (no fixed active-frame floor).
+		spec = { static_cast<int>(kRaplPl1MaxMw), 2, 31, 160, 0, 0 };
 		break;
 	case kProfileBalanced:
 	default:
