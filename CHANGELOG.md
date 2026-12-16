@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Opt-in `-wex-skip-gputicks` workaround for Tiger Lake-H GT1 (`9A60`/`9A68`/`9A70`): `wrapTGLRegisterRead` returns `0` for the framebuffer `GPU_TICKS` (`0x2910`) read that machine-checks some TGL-H GT1 parts during boot; publishes `WhateverXeSkipGPUTicks` (`#15`, upstream `#11`). Default off; the donor treats `0` as "no sample".
+
 ### Fixed
 
 - Lift the `TGLPowerSample` diagnostic read cap from 512 samples per boot to `0x7FFFFFFF` so XeMenuBar's GPU TOP card and continuous RC6/busy polling keep working past the first few minutes. The sampler still reads only the always-accessible mirror registers and keeps its monotonic read counter.
