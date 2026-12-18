@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Replace the `com.apple.WebKit.GPU`/Orion identity allowlist in `XeDataPolicy` with a generic valid-code-signature rule for the fixed Tiger Lake MTL/VA GPU bundle images. All Safari/WebKit processes and Chromium/Electron GPU helpers can read and map the drivers without per-app admission; unsigned or invalidly signed processes remain rejected and `MTLCompilerService` keeps its exact-path exception.
 - Lift the `TGLPowerSample` diagnostic read cap from 512 samples per boot to `0x7FFFFFFF` so XeMenuBar's GPU TOP card and continuous RC6/busy polling keep working past the first few minutes. The sampler still reads only the always-accessible mirror registers and keeps its monotonic read counter.
 - Remove fixed GPU frequency floors and caps from XePlus power profiles (650/800 MHz active-frame floors and the 750 MHz Quiet cap); GPU frequency is left on-demand between hardware RPn and RP0, with RC6 gating to 0 MHz at idle.
 

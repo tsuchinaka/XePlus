@@ -14,8 +14,6 @@ void *(*executableVnode)(void *);
 void *(*fileVnode)(void *);
 int (*getPath)(void *, char *, int *);
 int (*putVnode)(void *);
-const char *(*signingIdentity)(void *);
-int (*platformBinary)(void *);
 int (*signatureValid)(void *);
 using Open = int (*)(void *, void *, void *, int);
 using Map = int (*)(void *, void *, void *, int, int, uint64_t, int *);
@@ -38,24 +36,11 @@ bool allowed(void *vnode, bool executable) {
     if (client == XeDataPolicy::Client::None) return false;
     auto process = currentProcess();
     if (!process) return false;
-    if (client == XeDataPolicy::Client::WebKitGPU) {
-        // Current process lifetime covers these kernel queries; do not cache by
+    if (client == XeDataPolicy::Client::GPU) {
+        // Current process lifetime covers this kernel query; do not cache by
         // PID/path (exec and PID reuse would invalidate such a cache).
-        if (!signingIdentity || !platformBinary || !signatureValid) return false;
-        const char *id = signingIdentity(process);
-        const bool isPlatform = platformBinary(process) != 0;
-        const bool isValid = signatureValid(process) != 0;
-        if (XeDataPolicy::webKitGPU(id, isPlatform, isValid, nullptr)) return true;
-        if (!isValid || isPlatform || !id) return false;
-        // Reuse the caller's path buffer (boot-stack budget): the file path
-        // was already consumed by clientForFile above.
-        const char *exe = nullptr;
-        if (auto image = executableVnode(process)) {
-            int exeLength = sizeof(path);
-            if (!getPath(image, path, &exeLength)) exe = path;
-            putVnode(image);
-        }
-        return XeDataPolicy::webKitGPU(id, isPlatform, isValid, exe);
+        if (!signatureValid) return false;
+        return XeDataPolicy::gpuClient(signatureValid(process) != 0);
     }
     // The native compiler exception is only needed on Sonoma and later.
     if (getKernelVersion() < KernelVersion::Sonoma) return false;
@@ -100,14 +85,9 @@ void XeDataAccess::processKernel(KernelPatcher &p) {
     p.clearError();
     putVnode = reinterpret_cast<decltype(putVnode)>(p.solveSymbol(KernelPatcher::KernelID, "_vnode_put"));
     p.clearError();
-    signingIdentity = reinterpret_cast<decltype(signingIdentity)>(p.solveSymbol(KernelPatcher::KernelID, "_csproc_get_identity"));
-    p.clearError();
-    platformBinary = reinterpret_cast<decltype(platformBinary)>(p.solveSymbol(KernelPatcher::KernelID, "_csproc_get_platform_binary"));
-    p.clearError();
     signatureValid = reinterpret_cast<decltype(signatureValid)>(p.solveSymbol(KernelPatcher::KernelID, "_cs_valid"));
     p.clearError();
-    IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeWebKitIdentitySymbols",
-        signingIdentity && platformBinary && signatureValid);
+    IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeGPUSignedClientSymbols", signatureValid != nullptr);
     enabled = currentProcess && executableVnode && fileVnode && getPath && putVnode;
     IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeDataAccessSymbols", enabled);
 }

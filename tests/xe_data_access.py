@@ -11,8 +11,7 @@ harness = r'''
 #include <cstring>
 namespace KernelVersion { enum { Catalina=19, BigSur, Monterey, Ventura, Sonoma, Sequoia, Tahoe }; }
 int version=20; int getKernelVersion() { return version; }
-bool ready=true, processPresent=true, platform=true, valid=true, pathError=false;
-const char *identity="com.apple.WebKit.GPU";
+bool ready=true, processPresent=true, valid=true, pathError=false;
 const char *target="/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/P";
 const char *imagePath="/arbitrary/updated/Safari/WebKitGPU";
 int imageReads=0, releases=0;
@@ -20,18 +19,16 @@ void *currentProcess() { return processPresent ? (void*)2 : nullptr; }
 void *executableVnode(void*) { ++imageReads; return (void*)3; }
 int getPath(void *node,char *path,int*) { if(pathError)return 1; strcpy(path,node==(void*)1?target:imagePath);return 0; }
 int putVnode(void*) { ++releases; return 0; }
-const char *getIdentity(void*) { return identity; }
-int getPlatform(void*) { return platform; }
 int getValid(void*) { return valid; }
-const char *(*signingIdentity)(void*)=getIdentity;
-int (*platformBinary)(void*)=getPlatform;
 int (*signatureValid)(void*)=getValid;
 '''+functions+r'''
 int main(int argc, char **argv) {
+    // Fixed GPU bundle files are readable and mappable by any validly signed
+    // process; no identity, platform-binary, path or image lookup is required.
     for (int i=1; i<argc; ++i) {
         target=argv[i];
         assert(allowed((void*)1,true));
-        assert(!allowed((void*)1,false));
+        assert(allowed((void*)1,false));
     }
     target="/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/P";
     for(version=19;version<=26;++version) {
@@ -42,16 +39,12 @@ int main(int argc, char **argv) {
             imagePath=location;
             const int before=imageReads;
             assert(allowed((void*)1,true));
-            assert(imageReads==before); // Platform WebKit's executable path is never queried.
+            assert(allowed((void*)1,false));
+            assert(imageReads==before); // GPU clients never query executable paths.
         }
-        platform=false; assert(!allowed((void*)1,true)); platform=true;
-        valid=false; assert(!allowed((void*)1,true)); valid=true;
-        identity="com.apple.WebKit.WebContent"; assert(!allowed((void*)1,true));
-        identity=nullptr; assert(!allowed((void*)1,true)); identity="com.apple.WebKit.GPU";
-        signingIdentity=nullptr; assert(!allowed((void*)1,true)); signingIdentity=getIdentity;
-        platformBinary=nullptr; assert(!allowed((void*)1,true)); platformBinary=getPlatform;
-        signatureValid=nullptr; assert(!allowed((void*)1,true)); signatureValid=getValid;
-        assert(!allowed((void*)1,false));
+        valid=false; assert(!allowed((void*)1,true)); assert(!allowed((void*)1,false)); valid=true;
+        signatureValid=nullptr; assert(!allowed((void*)1,true));
+        signatureValid=getValid; assert(allowed((void*)1,true));
     }
     ready=false; assert(!allowed((void*)1,true)); ready=true;
     assert(!allowed(nullptr,true));
@@ -59,12 +52,15 @@ int main(int argc, char **argv) {
     pathError=true; assert(!allowed((void*)1,true)); pathError=false;
     target="/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/unlisted";
     assert(!allowed((void*)1,true));
+    target="/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/CS";
+    assert(allowed((void*)1,true));
+    assert(allowed((void*)1,false));
     target="/Library/GPUBundles/XeCompilerAdapter.bundle/Contents/MacOS/adapter.dylib";
     imagePath="/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService";
     for(version=20;version<=25;++version) assert(allowed((void*)1,true)==(version>=23));
     imagePath="/tmp/MTLCompilerService"; assert(!allowed((void*)1,true));
     assert(imageReads==releases);
-    puts("PASS: production access decision, six OS gates, relocation, trust failures, compiler boundary");
+    puts("PASS: production access decision, six OS gates, generic signed GPU client, compiler boundary");
 }
 '''
 def va_dependencies(expanded):

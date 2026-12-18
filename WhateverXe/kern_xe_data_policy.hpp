@@ -3,23 +3,13 @@
 #include <string.h>
 
 namespace XeDataPolicy {
-enum class Client { None, Compiler, WebKitGPU };
-// Identity comes from the running process's kernel code-signing state, never
-// Info.plist, a basename, or caller-provided metadata. Safari updates and moves
-// must not require enumerating executable locations.
-inline bool webKitGPU(const char *identity, bool platformBinary, bool valid,
-                      const char *executablePath = nullptr) {
-    if (!valid || !identity) return false;
-    if (platformBinary && !strcmp(identity, "com.apple.WebKit.GPU")) return true;
-    // Orion embeds WebKit in its own signed process, not a platform binary.
-    // Same exact-identity contract as the system GPU process.
-    if (!strcmp(identity, "com.kagi.kagimacOS")) return true;
-    // Orion's bundled GPU service keeps the system identifier but is signed
-    // by Kagi. Admit only that exact binary location inside Orion.app, so
-    // identifier spoofing from any other path still fails.
-    return !strcmp(identity, "com.apple.WebKit.GPU") && executablePath &&
-        strstr(executablePath, "/Orion.app/Contents/Frameworks/WebKit.framework/");
-}
+enum class Client { None, Compiler, GPU };
+// Every process with a valid kernel code signature may read and map the fixed
+// GPU driver images below. This is deliberately identity- and path-agnostic so
+// all Safari/WebKit helpers, Chromium/Electron GPU helpers and other signed
+// clients work without an app allowlist. Unsigned or invalidly signed clients
+// remain rejected; compiler-adapter access still has its exact-path contract.
+inline bool gpuClient(bool valid) { return valid; }
 inline bool service(const char *path, Client client = Client::Compiler) {
     // Compiler access keeps its original exact-path contract. WebKit has no
     // path-based fallback: even a familiar location must pass signature checks.
@@ -43,8 +33,8 @@ inline bool file(const char *path, bool executable) {
 }
 inline Client clientForFile(const char *path, bool executable) {
     if (file(path, executable)) return Client::Compiler;
-    // WebKit already permits Data reads; allow executable maps of fixed GPU images.
-    if (!path || !executable) return Client::None;
+    // Allow both reads and executable maps of the fixed GPU driver images.
+    if (!path) return Client::None;
     constexpr const char data[] = "/System/Volumes/Data";
     if (!strncmp(path, data, sizeof(data)-1)) path += sizeof(data)-1;
     constexpr const char va[] = "/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/";
@@ -52,14 +42,14 @@ inline Client clientForFile(const char *path, bool executable) {
         path += sizeof(va)-1;
         return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") ||
             !strcmp(path, "P") || !strcmp(path, "V9") ?
-            Client::WebKitGPU : Client::None;
+            Client::GPU : Client::None;
     }
     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
     if (strncmp(path, metal, sizeof(metal)-1)) return Client::None;
     path += sizeof(metal)-1;
     return !strcmp(path, "AppleIntelTGLGraphicsMTLDriver") || !strcmp(path, "descriptor.dylib") ||
         !strcmp(path, "impostor.dylib") || !strcmp(path, "impostor_orig.dylib") ||
-        !strcmp(path, "libigdmd.dylib") || !strcmp(path, "CS") ? Client::WebKitGPU : Client::None;
+        !strcmp(path, "libigdmd.dylib") || !strcmp(path, "CS") ? Client::GPU : Client::None;
 }
 inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
 inline bool executeOnly(int prot, int flags) {
