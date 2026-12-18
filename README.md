@@ -40,8 +40,8 @@ Live on the HP 240 G8 (TGL-U B0, Tahoe 26.7.3) with XeGuC modo3 and the XePlus-G
 | **Metal naming** | In-memory patch of the MTL driver `TGL`/`Unknown` strings to per-GPU family/product (signed bundle untouched) | `XePlusMetalFamily/Product` |
 | **GuC hardening** | Native SafeForceWake capture + CSB forcewake null-guard fallback; B0 workarounds unlocked under GuC; `GraphicsSchedulerSelect=3` publication under `-xeguc-modo3` | `G15Sched4`, `TGLG4B0WorkaroundsReady` |
 | **Panel** | Post-S3 eDP backlight PWM period/ctl auto-restore in the register-write hook; Tiger Lake eDP training rates from the panel DPCD link-rate table, with qualified rates/capabilities preserved across AUX failures and refreshes (`WhateverXe 0.9.0`) | — |
-| **Hang diagnostics** | Bounded per-stamp timeout witness (`TGLTimeoutWatchStatus`/`TGLTimeoutWatchReady`) and first-capture preservation across repeated hang signatures (`TGLHangStormStatus`) | — |
-| **Tests** | **254 CPU tests pass** (`python3 tools/test.py`) | — |
+| **Hang diagnostics & recovery** | Bounded per-stamp timeout witness (`TGLTimeoutWatchStatus`/`TGLTimeoutWatchReady`), base channel-list fallback after repeated NULL TGL event timeouts (`TGLTimeoutFallbackReady`/`TGLTimeoutFallbackStatus`), and first-capture preservation across repeated hang signatures (`TGLHangStormStatus`) | — |
+| **Tests** | **256 CPU tests pass** (`python3 tools/test.py`) | — |
 
 ## What's different from upstream
 

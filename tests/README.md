@@ -669,6 +669,10 @@ recover a wedged engine.
 `tgl_timeout_watch` pins the ring that records the accelerator's per-stamp
 timeout call: sequence order, wrap, a null channel result, a negative index and
 saturating count. Production only wraps `IGAccelEventMachine::eventTimeout` on
-the already-qualified donor bounds and publishes `TGLTimeoutWatchStatus`; it
-returns the native channel unchanged and makes no reset decision. The record
-shows whether a skipped restart ever had a channel to restart.
+the already-qualified donor bounds and publishes `TGLTimeoutWatchStatus`. After
+two consecutive NULL results for the same index inside 5 s it retries the
+lookup through `IOAccelEventMachineFast2::eventTimeout`'s channel-list scan
+(`tgl_timeout_fallback`, `TGLTimeoutFallbackStatus`) so a pending FIFO channel
+can still be returned to `restart_channel` when all TGL rings are disabled or
+idle; the per-index streak, window, bounds, resets and saturation are checked
+on CPU. This does not establish hardware recovery or install IOAccel locking.

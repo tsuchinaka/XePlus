@@ -31,6 +31,9 @@ assert 'setProperty' not in body, 'eventTimeout must not publish on its own stac
 assert 'tglTimeoutArmed' in body, 'recording must wait until accelerator start returns'
 assert 'thread_call_enter(tglTimeoutPublishCall)' in body
 assert 'return org(machine,index)' in body
+assert 'void *result=org(machine,index)' in body
+assert 'tglBaseEventTimeout' in body
+assert 'TGLTimeoutFallback::observe' in body
 assert 'return result' in body
 install = xe[xe.find('void tglInstallProgressWatch'):xe.find('void tglInstallProgressWatch') + 2800]
 assert '0x55, 0x48, 0x89, 0xE5' in xe
@@ -40,6 +43,11 @@ assert '-wex-tgl-no-timeout-watch' in install
 assert 'routeMultipleLong(index,timeoutHook,1,address,size)' in install
 assert 'routeMultiple(index,timeoutHook' not in install
 assert 'thread_call_allocate(tglTimeoutPublish,nullptr)' in install
+host = (root / 'WhateverXe/kern_host.cpp').read_text()
+assert 'processAccelFamily' in xe
+assert 'TGLTimeoutFallbackReady' in xe
+assert 'xe.processAccelFamily(patcher,index,address,size)' in host
+assert 'if(!accelSeen)processLoadedDependency(patcher,accelFamily)' in host
 assert 'printf("XePlus: progress watch' in install
 assert 'printf("XePlus: kext init\\n")' in start
 print('tgl_timeout_watch: PASS')

@@ -77,6 +77,7 @@ public:
 	 *  @return true if patched anything
 	 */
 	bool processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+	bool processAccelFamily(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
     bool ownedDisplay13Framebuffer(IOService *fb) const;
     bool failedDSIWakeFor(IOService *fb) const;
     bool isIntelDonor(size_t index) const;

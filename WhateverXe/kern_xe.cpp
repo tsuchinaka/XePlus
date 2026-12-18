@@ -111,6 +111,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_gsync.hpp"
 #include "kern_tgl_progress.hpp"
 #include "kern_tgl_timeout_watch.hpp"
+#include "kern_tgl_timeout_fallback.hpp"
 #include "kern_tgl_rpcs.hpp"
 #include "kern_tgl_vm.hpp"
 #include "kern_tgl_ppgtt.hpp"
@@ -404,7 +405,9 @@ bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
 namespace {
 mach_vm_address_t orgTGLCheckProgress {}, tglEventTimeoutStart {}, tglEventTimeoutEnd {};
 mach_vm_address_t orgTGLEventTimeout {};
+mach_vm_address_t tglBaseEventTimeout {};
 TGLTimeoutWatch::State tglTimeoutState {};
+TGLTimeoutFallback::State tglTimeoutFallbackState {};
 thread_call_t tglTimeoutPublishCall {};
 bool tglTimeoutArmed = false;
 uint32_t tglProgressGiveUps {};
@@ -433,6 +436,9 @@ static void tglTimeoutPublish(thread_call_param_t, thread_call_param_t) {
 	uint64_t out[2+TGLTimeoutWatch::Slots*2] {};
 	TGLTimeoutWatch::publish(snap,out);
 	root->setProperty("TGLTimeoutWatchStatus",out,sizeof(out));
+	uint64_t fallback[5] {};
+	TGLTimeoutFallback::publish(tglTimeoutFallbackState,fallback);
+	root->setProperty("TGLTimeoutFallbackStatus",fallback,sizeof(fallback));
 }
 void *wrapTGLEventTimeout(void *machine,int32_t index) {
 	auto org=reinterpret_cast<void *(*)(void *,int32_t)>(orgTGLEventTimeout);
@@ -443,6 +449,20 @@ void *wrapTGLEventTimeout(void *machine,int32_t index) {
 	uint64_t ticks {};clock_get_uptime(&ticks);
 	uint64_t ns {};absolutetime_to_nanoseconds(ticks,&ns);
 	void *result=org(machine,index);
+	// The TGL override finds only active streamer contexts. With every ring
+	// disabled/idle it returns NULL forever and finishEvent retries under the
+	// terminate lock. Retry through IOAccelEventMachineFast2's native channel
+	// list scan after a repeated NULL for this stamp index.
+	if(TGLTimeoutFallback::observe(tglTimeoutFallbackState,index,ns,result!=nullptr)) {
+		const auto base=__atomic_load_n(&tglBaseEventTimeout,__ATOMIC_ACQUIRE);
+		if(base) {
+			void *channel=reinterpret_cast<void *(*)(void *,int32_t)>(base)(machine,index);
+			if(channel) {
+				result=channel;
+				TGLTimeoutFallback::recordChannel(tglTimeoutFallbackState);
+			}
+		}
+	}
 	TGLTimeoutWatch::note(tglTimeoutState,ns,index,result!=nullptr);
 	if(tglTimeoutPublishCall) thread_call_enter(tglTimeoutPublishCall);
 	return result;
@@ -5176,6 +5196,16 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 		}
 		return;
 	}
+}
+
+bool XE::processAccelFamily(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+	const char *symbol="__ZN24IOAccelEventMachineFast212eventTimeoutEi";
+	const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);
+	patcher.clearError();
+	const bool ready=fn>=address && fn<address+size;
+	if(ready) __atomic_store_n(&tglBaseEventTimeout,fn,__ATOMIC_RELEASE);
+	IORegistryEntry::getRegistryRoot()->setProperty("TGLTimeoutFallbackReady",ready);
+	return ready;
 }
 
 bool XE::isGraphicsStack(size_t index) const {

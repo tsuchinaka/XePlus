@@ -131,6 +131,7 @@ struct XeHost {
  std::vector<IOService*> owned;bool ownedDisplay13Framebuffer(IOService *f)const{return std::find(owned.begin(),owned.end(),f)!=owned.end();}
  IOFramebuffer *degraded=nullptr; bool failedDSIWakeFor(IOFramebuffer *f) const {return f && f==degraded;}
  void processKernel(KernelPatcher &,DeviceInfo *){events.push_back(8);}
+ bool processAccelFamily(KernelPatcher&,size_t,mach_vm_address_t,size_t){return true;}
  void processKext(KernelPatcher&,size_t index,mach_vm_address_t,size_t){
   if(index==3){providerReady=providerOK;return;}
   if(requireProvider && isIntelFramebuffer(index) && !providerReady)++rejectedDonors;
