@@ -176,5 +176,7 @@
   "-wex-tgl-no-timeout-watch": [],
   "-wex-tgl-perctx-preempt": [],
   "-wex-tgl-no-posh-cg": [],
-  "-wex-skip-gputicks": []
+  "-wex-skip-gputicks": [],
+  "-wexhwgvaid": [],
+  "-wexnohwgvaid": []
 }

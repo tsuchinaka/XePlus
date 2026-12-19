@@ -7,6 +7,7 @@
 #include <Headers/kern_disasm.hpp>
 #include "kern_xelp_device.hpp"
 #include "kern_xe_data_access.hpp"
+#include "kern_fairplay.hpp"
 #include "kern_xepm.hpp"
 #include "kern_backlight_profile.hpp"
 #include "kern_metal_name.hpp"
@@ -51,6 +52,7 @@ void XeHost::init() {
  lilu.onKextLoadForce(&surface);
  xe.init();
  XeDataAccess::init();
+ XeFairPlay::init();
 }
 void XeHost::captureFirmware() {
  auto info=DeviceInfo::create();if(!info)return;
