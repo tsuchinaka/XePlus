@@ -6,6 +6,10 @@
 
 - Opt-in `-wex-skip-gputicks` workaround for Tiger Lake-H GT1 (`9A60`/`9A68`/`9A70`): `wrapTGLRegisterRead` returns `0` for the framebuffer `GPU_TICKS` (`0x2910`) read that machine-checks some TGL-H GT1 parts during boot; publishes `WhateverXeSkipGPUTicks` (#15, upstream #11). Default off.
 
+### Changed
+
+- `WhateverXe/kern_xe_data_policy.hpp`: strip `/System/Volumes/Data` once and bail out early on non-`/Library/GPUBundles/` paths so Sandbox-denied opens/mmaps elsewhere avoid duplicate prefix scans.
+
 ### Fixed
 
 - Force FairPlay's software key path on Intel iGPU systems (`-wexhwgvaid`, auto with `-disablegfxfirmware`): publish an unlisted `hwgva-id` (`Mac-0000000000000000`) on the device-tree root and rewrite AppleGVA's `board-id\0hw.model` lookup in shared-cache pages through a `_cs_validate_page` route. AppleGVA logs `KE not supported` and CoreMedia DRM uses software key exchange instead of failing with `ME not loaded` / `flow_KE1 getParam 7` / `-15842`; hardware video decode stays on. Opt out with `-wexnohwgvaid`; `sysctl debug.wexgvapatched` counts patched pages (port of WhateverXe #48 / iqsanfm's hwgva-id patch).
