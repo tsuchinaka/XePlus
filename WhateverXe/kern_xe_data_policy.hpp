@@ -28,7 +28,8 @@ inline bool fileAfterBundles(const char *path, bool executable) {
     constexpr const char dir[] = "XeCompilerAdapter.bundle/Contents/";
     if (strncmp(path, dir, sizeof(dir)-1)) return false;
     path += sizeof(dir)-1;
-    if (!strcmp(path, "MacOS/adapter.dylib") || !strcmp(path, "MacOS/libigc-tgl.dylib")) return true;
+    if (!strcmp(path, "MacOS/adapter.dylib") || !strcmp(path, "MacOS/adapter_orig.dylib") ||
+        !strcmp(path, "MacOS/libigc-tgl.dylib")) return true;
     return !executable && (!strcmp(path, "MacOS/runtime.igc64.bc") || !strcmp(path, "Info.plist"));
 }
 inline bool file(const char *path, bool executable) {

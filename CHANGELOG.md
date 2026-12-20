@@ -8,6 +8,7 @@
 
 ### Changed
 
+- `WhateverXe/kern_xe_data_policy.hpp`: allow `XeCompilerAdapter.bundle/Contents/MacOS/adapter_orig.dylib` for sandboxed `MTLCompilerService` (mirroring `impostor_orig.dylib`) so wrapper compiler adapters can delegate cleanly to the original adapter.
 - `WhateverXe/kern_xe_data_policy.hpp`: strip `/System/Volumes/Data` once and bail out early on non-`/Library/GPUBundles/` paths so Sandbox-denied opens/mmaps elsewhere avoid duplicate prefix scans.
 - `WhateverXe/kern_tgl_timeout_fallback.hpp`: use relaxed atomic CAS/load for `calls`, `nulls`, `eligible`, and `channels` so background `tglTimeoutPublish` reads cannot race with `wrapTGLEventTimeout`.
 

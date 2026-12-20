@@ -7,7 +7,7 @@ int main() {
     assert(service("/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService"));
     assert(!service("/tmp/MTLCompilerService"));
     assert(!service("/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService-extra"));
-    for (auto suffix : {"MacOS/adapter.dylib", "MacOS/libigc-tgl.dylib"}) {
+    for (auto suffix : {"MacOS/adapter.dylib", "MacOS/adapter_orig.dylib", "MacOS/libigc-tgl.dylib"}) {
         assert(file((base+suffix).c_str(), true));
         assert(file(("/System/Volumes/Data"+base+suffix).c_str(), true));
     }
