@@ -9,6 +9,7 @@
 ### Changed
 
 - `WhateverXe/kern_xe_data_policy.hpp`: strip `/System/Volumes/Data` once and bail out early on non-`/Library/GPUBundles/` paths so Sandbox-denied opens/mmaps elsewhere avoid duplicate prefix scans.
+- `WhateverXe/kern_tgl_timeout_fallback.hpp`: use relaxed atomic CAS/load for `calls`, `nulls`, `eligible`, and `channels` so background `tglTimeoutPublish` reads cannot race with `wrapTGLEventTimeout`.
 
 ### Fixed
 

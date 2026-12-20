@@ -22,7 +22,10 @@ struct State {
 };
 
 inline void saturatingIncrement(uint32_t &value) {
-	if (value != UINT32_MAX) ++value;
+	uint32_t cur = __atomic_load_n(&value, __ATOMIC_RELAXED);
+	while (cur != UINT32_MAX &&
+	       !__atomic_compare_exchange_n(&value, &cur, cur + 1, false,
+	                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 }
 
 // Returns true only when the native NULL should be retried with the base
@@ -48,13 +51,13 @@ inline void recordChannel(State &s) {
 	saturatingIncrement(s.channels);
 }
 
-// schema, calls, nulls, eligible, channels
+// schema, calls, nulls, eligible, channels (atomic reads for concurrent publish)
 inline void publish(const State &s, uint64_t *out) {
 	out[0] = Schema;
-	out[1] = s.calls;
-	out[2] = s.nulls;
-	out[3] = s.eligible;
-	out[4] = s.channels;
+	out[1] = __atomic_load_n(&s.calls, __ATOMIC_RELAXED);
+	out[2] = __atomic_load_n(&s.nulls, __ATOMIC_RELAXED);
+	out[3] = __atomic_load_n(&s.eligible, __ATOMIC_RELAXED);
+	out[4] = __atomic_load_n(&s.channels, __ATOMIC_RELAXED);
 }
 
 }  // namespace TGLTimeoutFallback
