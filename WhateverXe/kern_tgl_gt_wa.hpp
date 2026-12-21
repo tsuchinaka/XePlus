@@ -46,6 +46,7 @@ struct Result {
     uint32_t vdboxBefore {};
     uint32_t vdboxAfter {};
     uint32_t engineWrites {};
+    uint32_t mediaFuse[8] {}; // {0x9118, 0x9120, 0x9138, 0x913C, 0x9140, 0x1C3F10, 0x1C009C, 0x1C00C4}
 };
 
 inline uint32_t firstSubslice(uint32_t dssMask) {
@@ -124,6 +125,12 @@ inline Result apply(IO &io, bool applyDfr, bool applyVdbox, bool applyEngine) {
         (void)io.read(MCRSelector);
         r.engineWrites = 5U;
     }
+
+    // Read-only GT/media/VDBOX fuse & clock-gate snapshot (under caller's forcewake).
+    static constexpr uint32_t kMediaFuseRegs[8] {
+        0x9118U, 0x9120U, 0x9138U, 0x913CU, 0x9140U, 0x1C3F10U, 0x1C009CU, 0x1C00C4U
+    };
+    for (unsigned i = 0; i < 8U; ++i) r.mediaFuse[i] = io.read(kMediaFuseRegs[i]);
 
     return r;
 }

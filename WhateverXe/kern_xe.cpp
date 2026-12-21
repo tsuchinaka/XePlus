@@ -136,6 +136,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_context_teardown.hpp"
 #include "kern_xelp_video_irq.hpp"
 #include "kern_xepm.hpp"
+#include "kern_xe_anv.hpp"
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_cpu.hpp>
@@ -16502,7 +16503,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 	}
 	tglRecordStartOrder(6,that,9,0,0,result);
 	printf("XePlus: accelerator start returned %d\n", result?1:0);
-	if(result) tglArmTimeoutWatch();
+	if(result) { tglArmTimeoutWatch(); xeAnvOnAcceleratorReady(that); }
 	SYSLOG("igfx", "TGL accelerator start returned %d", result);
 	if(result && callbackXE->adlnDetected && checkKernelArgument("-wex-adln-kernel-ctx"))adlnRunKernelContextTrial(that);
 	return result;
@@ -17379,6 +17380,7 @@ static void tglGTWorkaroundsPublish(const TGLGTWorkarounds::Result &r) {
  uint32_t st[6] {r.dfrBefore,r.dfrAfter,r.vdboxBefore,r.vdboxAfter,r.engineWrites,
   (r.dfrApplied?1U:0U)|(r.dfrVerified?2U:0U)|(r.vdboxApplied?4U:0U)|(r.vdboxVerified?8U:0U)};
  root->setProperty("TGLGTWorkaroundsState",st,sizeof(st));
+ root->setProperty("TGLMediaFuseState",const_cast<uint32_t *>(r.mediaFuse),sizeof(r.mediaFuse));
 }
 static void tglGTWorkaroundsApply(TGLCSBIO &io) {
  if (!tglGTWorkaroundsEnabled) return;

@@ -178,5 +178,6 @@
   "-wex-tgl-no-posh-cg": [],
   "-wex-skip-gputicks": [],
   "-wexhwgvaid": [],
-  "-wexnohwgvaid": []
+  "-wexnohwgvaid": [],
+  "-wex-anv": []
 }

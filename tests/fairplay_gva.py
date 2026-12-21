@@ -33,10 +33,13 @@ int main() {
   assert(wanted(false, true, false));
   assert(!wanted(true, false, true));
   assert(!wanted(true, true, true));
-  // layout: same size, both NUL separated, only the property name differs
+  // layout: same size, both NUL separated, only the targeted field differs
   assert(sizeof(BoardIdOriginal) == sizeof(BoardIdPatched));
-  assert(!memcmp(BoardIdOriginal, "board-id", 9) && !memcmp(BoardIdPatched, "hwgva-id", 9));
-  assert(!memcmp(BoardIdOriginal + 9, BoardIdPatched + 9, sizeof(BoardIdOriginal) - 9));
+  assert(!memcmp(BoardIdOriginal, "uneCameraNR\0board-id\0hw.model", sizeof(BoardIdOriginal)));
+  assert(!memcmp(BoardIdPatched, "uneCameraNR\0hwgva-id\0hw.model", sizeof(BoardIdPatched)));
+  assert(sizeof(GvaKe1Original) == sizeof(GvaKe1Patched));
+  assert(!memcmp(GvaKe1Original, "tance = %p\n\0ke1\0GVA error:", sizeof(GvaKe1Original)));
+  assert(!memcmp(GvaKe1Patched, "tance = %p\n\0ke0\0GVA error:", sizeof(GvaKe1Patched)));
   // the injected id is a well-formed but unlisted board-id
   assert(strlen(HwGvaId) == 20 && !strncmp(HwGvaId, "Mac-", 4));
   assert(strcmp(HwGvaId, "Mac-5F9802EFE386AA28") != 0);

@@ -2,11 +2,11 @@
 
 # XePlus
 
-A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.9.0` base, released as **XePlus `0.0.4`**) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (`0.0.2`), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
+A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.9.0` base, released as **XePlus `0.0.5`**) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (`0.0.5`), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
 
 > **AI assistance:** AI wrote a lot of this. The diff was reviewed and the result was checked on real hardware before it was committed. If that ruins your day, the door is right there.
 
-> **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia and macOS 26.7.3 Tahoe). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The OpenCore kext builds as `XePlus.kext` (`com.tsuchinaka.XePlus`, `0.0.4`), while keeping the `org.b00t0x.AppleIntelTGLCompat` provider ABI (`0.5.0`) so signed Graphics payloads continue working cleanly in AuxKC.
+> **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia and macOS 26.7.3 Tahoe). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The OpenCore kext builds as `XePlus.kext` (`com.tsuchinaka.XePlus`, `0.0.5`), while keeping the `org.b00t0x.AppleIntelTGLCompat` provider ABI (`0.5.0`) so signed Graphics payloads continue working cleanly in AuxKC.
 
 [CHANGELOG](CHANGELOG.md)
 
@@ -41,7 +41,7 @@ Live on the HP 240 G8 (TGL-U B0, Tahoe 26.7.3) with XeGuC modo3 and the XePlus-G
 | **GuC hardening** | Native SafeForceWake capture + CSB forcewake null-guard fallback; B0 workarounds unlocked under GuC; `GraphicsSchedulerSelect=3` publication under `-xeguc-modo3` | `G15Sched4`, `TGLG4B0WorkaroundsReady` |
 | **Panel** | Post-S3 eDP backlight PWM period/ctl auto-restore in the register-write hook; Tiger Lake eDP training rates from the panel DPCD link-rate table, with qualified rates/capabilities preserved across AUX failures and refreshes (`WhateverXe 0.9.0`) | — |
 | **Hang diagnostics & recovery** | Bounded per-stamp timeout witness (`TGLTimeoutWatchStatus`/`TGLTimeoutWatchReady`), base channel-list fallback after repeated NULL TGL event timeouts (`TGLTimeoutFallbackReady`/`TGLTimeoutFallbackStatus`), and first-capture preservation across repeated hang signatures (`TGLHangStormStatus`) | — |
-| **Tests** | **256 CPU tests pass** (`python3 tools/test.py`) | — |
+| **Tests** | **258 CPU tests pass** (`python3 tools/test.py`) | — |
 
 ## What's different from upstream
 

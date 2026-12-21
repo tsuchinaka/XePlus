@@ -18,14 +18,20 @@
 #include <stdint.h>
 
 namespace XeFairPlay {
-// AppleGVA reads its model through these adjacent cstrings; both sides keep
-// the same length so the page layout does not change.
-static constexpr char BoardIdOriginal[] = "board-id\0hw.model";
-static constexpr char BoardIdPatched[] = "hwgva-id\0hw.model";
-// Same length as a real board-id, absent from AppleGVA's support table.
+// Keep AppleGVA's real board-id lookup intact so AVDLoadAllAccelerators
+// succeeds on multi-session / reopen paths and preserves burstSize/hwe/facetime
+// settings. Disable only AppleGVA's hardware KE1 capability lookup ("ke1" ->
+// "ke0") so FairPlay uses the software key path, and keep hwgva-id scoped to
+// AppleVPA's adjacent cstring pair.
+static constexpr char BoardIdOriginal[] = "uneCameraNR\0board-id\0hw.model";
+static constexpr char BoardIdPatched[] = "uneCameraNR\0hwgva-id\0hw.model";
+static constexpr char GvaKe1Original[] = "tance = %p\n\0ke1\0GVA error:";
+static constexpr char GvaKe1Patched[] = "tance = %p\n\0ke0\0GVA error:";
+// Same length as a real board-id, absent from AppleGVA/AppleVPA support tables.
 static constexpr char HwGvaId[] = "Mac-0000000000000000";
 
-static_assert(sizeof(BoardIdOriginal) == sizeof(BoardIdPatched), "patch must keep length");
+static_assert(sizeof(BoardIdOriginal) == sizeof(BoardIdPatched), "vpa patch must keep length");
+static_assert(sizeof(GvaKe1Original) == sizeof(GvaKe1Patched), "gva ke1 patch must keep length");
 static_assert(sizeof(HwGvaId) == sizeof("Mac-5F9802EFE386AA28"), "board-id length");
 
 // Pure policy, kept separate for the CPU test.

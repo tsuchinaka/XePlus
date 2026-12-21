@@ -22,12 +22,20 @@ void wrapCsValidatePage(vnode *vp, void *pager, uint64_t pageOffset, const void 
 	FunctionCast(wrapCsValidatePage, orgCsValidatePage)(vp, pager, pageOffset, data, validated, tainted, nx);
 	if (!vp || !data) return;
 	// Cheap byte check first: almost every page in the system ends here.
-	if (!lilu_os_memmem(data, PAGE_SIZE, XeFairPlay::BoardIdOriginal, sizeof(XeFairPlay::BoardIdOriginal))) return;
+	const bool hasVpa = lilu_os_memmem(data, PAGE_SIZE, XeFairPlay::BoardIdOriginal, sizeof(XeFairPlay::BoardIdOriginal)) != nullptr;
+	const bool hasKe1 = lilu_os_memmem(data, PAGE_SIZE, XeFairPlay::GvaKe1Original, sizeof(XeFairPlay::GvaKe1Original)) != nullptr;
+	if (!hasVpa && !hasKe1) return;
 	char path[PATH_MAX];
 	int length = PATH_MAX;
 	if (vn_getpath(vp, path, &length) != 0 || !UserPatcher::matchSharedCachePath(path)) return;
-	if (KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, XeFairPlay::BoardIdOriginal,
+	bool patched = false;
+	if (hasVpa && KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, XeFairPlay::BoardIdOriginal,
 			sizeof(XeFairPlay::BoardIdOriginal), XeFairPlay::BoardIdPatched, sizeof(XeFairPlay::BoardIdPatched)))
+		patched = true;
+	if (hasKe1 && KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, XeFairPlay::GvaKe1Original,
+			sizeof(XeFairPlay::GvaKe1Original), XeFairPlay::GvaKe1Patched, sizeof(XeFairPlay::GvaKe1Patched)))
+		patched = true;
+	if (patched)
 		__atomic_add_fetch(&patchedPages, 1, __ATOMIC_RELAXED);
 }
 

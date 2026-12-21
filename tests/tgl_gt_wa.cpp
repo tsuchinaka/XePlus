@@ -73,6 +73,8 @@ int main() {
     assert(io.regs[TGLGTWorkarounds::SamplerMode] == 0x80018001U);
     // MCR selector restored to caller's original value.
     assert(io.regs[TGLGTWorkarounds::MCRSelector] == 0x80000000U);
+    assert(r1.mediaFuse[3] == 0x00000006U); // 0x913C SubsliceFuse
+    assert(r1.mediaFuse[5] == (0x00000010U | TGLGTWorkarounds::IECPUnitClkGateDis)); // 0x1C3F10 after WA
 
     // 3. Re-applying when already set must verify without redundant DFR/VDBox writes.
     const auto r2 = TGLGTWorkarounds::apply(io, true, true, true);

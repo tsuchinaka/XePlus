@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+## 0.0.5
+
+Update XePlus to 0.0.5 (based on WhateverXe 0.9.0) and pair with XePlus-Graphics 0.0.5 (0.0.2+ compatible).
+
+> **Hardware test warning:** This release has only been tested on an **HP 240 G8** with an **Intel Core i3-1115G4** and **Intel UHD Graphics G4 (`8086:9A78`)**. Other GPUs, CPUs, laptops, and configurations are untested; use at your own risk.
+
 ### Added
 
 - Opt-in `-wex-skip-gputicks` workaround for Tiger Lake-H GT1 (`9A60`/`9A68`/`9A70`): `wrapTGLRegisterRead` returns `0` for the framebuffer `GPU_TICKS` (`0x2910`) read that machine-checks some TGL-H GT1 parts during boot; publishes `WhateverXeSkipGPUTicks` (#15, upstream #11). Default off.
+- Read-only `TGLMediaFuseState` snapshot (`0x9118`, `0x9120`, `0x9138`, `0x913C`, `0x9140`, `0x1C3F10`, `0x1C009C`, `0x1C00C4`) captured under forcewake in `TGLGTWorkarounds::apply` and published to IORegistry (`kern_tgl_gt_wa.hpp`, `kern_xe.cpp`).
+- Opt-in `-wex-anv` native Vulkan (Mesa ANV) kernel ABI scaffold and pure-logic validation helpers (`kern_xe_anv.{hpp,cpp}`, `tests/xe_anv.cpp`). Default off.
 
 ### Changed
 
@@ -14,11 +22,16 @@
 
 ### Fixed
 
-- Force FairPlay's software key path on Intel iGPU systems (`-wexhwgvaid`, auto with `-disablegfxfirmware`): publish an unlisted `hwgva-id` (`Mac-0000000000000000`) on the device-tree root and rewrite AppleGVA's `board-id\0hw.model` lookup in shared-cache pages through a `_cs_validate_page` route. AppleGVA logs `KE not supported` and CoreMedia DRM uses software key exchange instead of failing with `ME not loaded` / `flow_KE1 getParam 7` / `-15842`; hardware video decode stays on. Opt out with `-wexnohwgvaid`; `sysctl debug.wexgvapatched` counts patched pages (port of WhateverXe #48 / iqsanfm's hwgva-id patch).
+- Force FairPlay's software key path on Intel iGPU systems (`-wexhwgvaid`, auto with `-disablegfxfirmware`): scope `hwgva-id` (`Mac-0000000000000000`) to AppleVPA's adjacent cstring pair and disable AppleGVA's hardware KE1 lookup (`ke1` → `ke0`) so `AVDLoadAllAccelerators` succeeds on multi-session/reopen paths while CoreMedia DRM uses software key exchange. Opt out with `-wexnohwgvaid`; `sysctl debug.wexgvapatched` counts patched pages (port of WhateverXe #48 / iqsanfm's hwgva-id patch).
 - Avoid the #356 termination deadlock when Tiger Lake's TGL `IGAccelEventMachine::eventTimeout` returns NULL with every ring disabled/idle: after two consecutive NULL results for the same stamp index within 5 s, retry the lookup with `IOAccelEventMachineFast2::eventTimeout`'s native channel-list scan so a pending FIFO channel can still be restarted instead of `commandQueueStop` spinning under the terminate lock (`TGLTimeoutFallbackStatus`).
 - Replace the `com.apple.WebKit.GPU`/Orion identity allowlist in `XeDataPolicy` with a generic valid-code-signature rule for the fixed Tiger Lake MTL/VA GPU bundle images; Safari/WebKit and Chromium/Electron GPU helpers map the drivers without per-app admission while invalid or unsigned clients remain denied and `MTLCompilerService` keeps its exact-path exception.
 - Lift the `TGLPowerSample` read cap from 512 samples per boot to `0x7FFFFFFF` so XeMenuBar GPU TOP polling keeps working past the first minutes; the sampler still reads only always-accessible mirror registers.
 - Remove fixed GPU frequency floors and caps from XePlus power profiles (650/800 MHz active-frame floors and the 750 MHz Quiet cap); GPU frequency is left on-demand between hardware RPn and RP0, with RC6 gating to 0 MHz at idle.
+
+### Compatibility
+
+- Pair with XePlus-Graphics 0.0.5 (0.0.2+ compatible). VP9 hardware decode requires Graphics 0.0.2+ and boot-arg `-wex-vp9`.
+- macOS support follows WhateverXe 0.9.0: Big Sur (`11.7.11`), Monterey (`12.7.6`), Ventura (`13.7.8`), Sonoma (`14.8.9`), Sequoia (`15.8.x`), Tahoe (`26.7+`).
 
 ## 0.0.4
 
