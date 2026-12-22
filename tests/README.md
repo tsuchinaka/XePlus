@@ -670,9 +670,13 @@ recover a wedged engine.
 timeout call: sequence order, wrap, a null channel result, a negative index and
 saturating count. Production only wraps `IGAccelEventMachine::eventTimeout` on
 the already-qualified donor bounds and publishes `TGLTimeoutWatchStatus`. After
-two consecutive NULL results for the same index inside 5 s it retries the
+two consecutive NULL results for the same index inside 20 s it retries the
 lookup through `IOAccelEventMachineFast2::eventTimeout`'s channel-list scan
 (`tgl_timeout_fallback`, `TGLTimeoutFallbackStatus`) so a pending FIFO channel
 can still be returned to `restart_channel` when all TGL rings are disabled or
 idle; the per-index streak, window, bounds, resets and saturation are checked
-on CPU. This does not establish hardware recovery or install IOAccel locking.
+on CPU, including the 5.4-6.4 s repeat intervals measured on a 9A49 (#356).
+This does not establish hardware recovery or install IOAccel locking.
+
+`tgl_mmio_trace` checks the first-touch policy behind `-wex-trace-accel-mmio`:
+silent until armed, one line per register and direction, and a fixed limit.

@@ -81,7 +81,8 @@ All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless 
    | --- | --- |
    | `-allow3d -disablegfxfirmware -wex-pmg4` | **Auto-enabled on TGL-U/H:** 3D acceleration, host scheduling, power profile + `TGLFenceKick` |
    | `-wex-tgl-edp-keep` | Internal eDP panel goes black at boot → keep the firmware link |
-   | `-wex-skip-gputicks` | Tiger Lake-H GT1 (`9A60`/`9A68`/`9A70`) boot freeze/Machine Check at the framebuffer `GPU_TICKS` (`0x2910`) read → skip that read (`WhateverXeSkipGPUTicks=Yes`; donor treats 0 as "no sample") |
+   | `-wex-read-gputicks` | Turns off the automatic `GPU_TICKS` (`0x2910`) skip on Tiger Lake-H GT1 (`9A60`/`9A68`/`9A70`), where that read freezes the boot (`WhateverXeSkipGPUTicks=Yes` when skipping; `-wex-skip-gputicks` forces it on other devices) |
+   | `-wex-trace-accel-mmio` | Freeze while the accelerator starts → prints each framebuffer register before it is first touched; photograph the last lines |
    | `-wex-vp9` | Hardware VP9 decode with XePlus-Graphics `0.0.2` on Tahoe → publish `IOGVAXDecode=2` and VP9 decode capabilities |
    | `-wex-no-edp` | Desktops/mini PCs with no internal panel |
    | `-allow3d -disablegfxfirmware` | Testing Alder Lake-N |

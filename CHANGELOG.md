@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- Opt-in `-wex-trace-accel-mmio`: from framebuffer registration on, prints each framebuffer register before its first read or write (400 lines at most), so a hard freeze leaves the last register on screen (`kern_tgl_mmio_trace.hpp`, #15).
+- `TGLTimeoutFallbackStatus` gains two words: repeats that came too late to count, and the longest repeat interval that did count.
+
+### Changed
+
+- The `GPU_TICKS` (`0x2910`) skip is now automatic on Tiger Lake-H GT1 (`9A60`/`9A68`/`9A70`); `-wex-read-gputicks` restores the native read (#15).
+
+### Fixed
+
+- Tiger Lake timeout fallback: the window for consecutive NULL results was 5 s, but the driver itself waits about 5 s per attempt, so repeats measured on a 9A49 arrived 5.4-6.4 s apart and almost never counted. It is now 20 s (WhateverXe #356). Not yet confirmed to recover a hang on hardware.
+
 ## 0.0.5
 
 Update XePlus to 0.0.5 (based on WhateverXe 0.9.0) and pair with XePlus-Graphics 0.0.5 (0.0.2+ compatible).

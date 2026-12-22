@@ -99,6 +99,12 @@ inline bool desktopGTDevice(uint32_t pci) {
     return e && (e->family==Family::AlderLakeS || e->family==Family::RaptorLakeS);
 }
 
+// Tiger Lake-H GT1: reading GPU_TICKS (0x2910) stops the machine (#15).
+inline bool hangsOnGPUTicks(uint32_t pci) {
+    const auto e=deviceEntry(pci);
+    return e && e->backend==GT::TGLGT1;
+}
+
 inline bool display12SmallGT(GT gt) {return gt==GT::ADLSSmall || gt==GT::TGLGT1;}
 inline bool display12SmallGTDevice(uint32_t pci) {
     const auto e=deviceEntry(pci);

@@ -177,6 +177,8 @@
   "-wex-tgl-perctx-preempt": [],
   "-wex-tgl-no-posh-cg": [],
   "-wex-skip-gputicks": [],
+  "-wex-read-gputicks": [],
+  "-wex-trace-accel-mmio": [],
   "-wexhwgvaid": [],
   "-wexnohwgvaid": [],
   "-wex-anv": []

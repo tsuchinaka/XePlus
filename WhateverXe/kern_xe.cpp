@@ -112,6 +112,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_progress.hpp"
 #include "kern_tgl_timeout_watch.hpp"
 #include "kern_tgl_timeout_fallback.hpp"
+#include "kern_tgl_mmio_trace.hpp"
 #include "kern_tgl_rpcs.hpp"
 #include "kern_tgl_vm.hpp"
 #include "kern_tgl_ppgtt.hpp"
@@ -437,7 +438,7 @@ static void tglTimeoutPublish(thread_call_param_t, thread_call_param_t) {
 	uint64_t out[2+TGLTimeoutWatch::Slots*2] {};
 	TGLTimeoutWatch::publish(snap,out);
 	root->setProperty("TGLTimeoutWatchStatus",out,sizeof(out));
-	uint64_t fallback[5] {};
+	uint64_t fallback[TGLTimeoutFallback::PublishedWords] {};
 	TGLTimeoutFallback::publish(tglTimeoutFallbackState,fallback);
 	root->setProperty("TGLTimeoutFallbackStatus",fallback,sizeof(fallback));
 }
@@ -4991,10 +4992,12 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
-	// Opt-in workaround: a GPU_TICKS (0x2910) read from the framebuffer PM
-	// path hangs some Tiger Lake-H GT1 parts (9A60/9A68/9A70) with a machine
-	// check. The donor treats 0 as "no sample".
-	tglSkipGPUTicks=checkKernelArgument("-wex-skip-gputicks");
+	// A GPU_TICKS (0x2910) read from the framebuffer PM path hangs Tiger Lake-H
+	// GT1 parts (9A60/9A68/9A70) with a machine check. The donor treats 0 as
+	// "no sample". Automatic on those parts; the argument forces it elsewhere.
+	tglSkipGPUTicks=checkKernelArgument("-wex-skip-gputicks") ||
+		(XELP::hangsOnGPUTicks(xeProfile.identity) && !checkKernelArgument("-wex-read-gputicks"));
+	tglTraceAccelMMIO=checkKernelArgument("-wex-trace-accel-mmio");
 	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeSkipGPUTicks",tglSkipGPUTicks);
     // ADLP_LOAD_ONLY_KERNEL: do not enter TGL MMIO/FIA, bootstrap or VM setup.
     const auto physicalEntry=XELP::deviceEntry(xeProfile.identity);
@@ -16772,6 +16775,10 @@ void XE::wrapTGLAcceleratorStop(IOService *that,IOService *provider) {
  }
 }
 
+// Opt-in -wex-trace-accel-mmio. Armed at framebuffer registration; each line is
+// printed before its access, so a freeze leaves the register on screen.
+static TGLMMIOTrace::State tglMMIOTrace {};
+
 // Separate bounded startup history: no private-object reads or additional MMIO.
 void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint64_t result, uint64_t detail) {
 	static uint32_t sequence {};
@@ -16832,6 +16839,7 @@ void XE::wrapTGLAcceleratorFailure(IOService *that, uint32_t reason) {
 }
 
 bool XE::wrapTGLAcceleratorRegister(IOService *that) {
+	if (callbackXE->tglTraceAccelMMIO) TGLMMIOTrace::arm(tglMMIOTrace);
 	tglObserveAccelerator(that, 4, false, 0, 0);
 	auto controller=display13FBGTT.controller;
 	if(callbackXE->adlnDetected) {
@@ -19812,8 +19820,15 @@ uint32_t XE::wrapTGLTopDDC(void *fb, int connection, uint32_t block, uint32_t ty
 	return r;
 }
 
+static void tglTraceMMIO(unsigned long reg, bool write) {
+	if (!TGLMMIOTrace::firstTouch(tglMMIOTrace, static_cast<uint32_t>(reg), write)) return;
+	printf("XePlus: mmio %s %lx\n", write ? "write" : "read", reg);
+	IODelay(1000);
+}
+
 uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {
  if(reg==0x2910 && callbackXE->tglSkipGPUTicks)return 0;
+ if(callbackXE->tglTraceAccelMMIO)tglTraceMMIO(reg,false);
  if(comboClockAccess(access))reg=comboClockTransaction.translation.reg(reg,XELPComboClock::donorPC(callbackXE->framebufferClockImage,reinterpret_cast<uintptr_t>(__builtin_return_address(0))));
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(35,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),0);
@@ -22157,6 +22172,7 @@ void XE::tglObserveScanout(void *fb, void *plane, uint32_t event, bool done, uin
 // Per-thread slots span the synchronous gamma call; publication is after it has
 // returned and released its native register lock. Upload and readback stay separate.
 void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
+	if (callbackXE->tglTraceAccelMMIO) tglTraceMMIO(reg, true);
 	if (callbackXE->tglActive && callbackXE->tglComboPLLFractionCaller &&
 		reinterpret_cast<uintptr_t>(__builtin_return_address(0)) == callbackXE->tglComboPLLFractionCaller) {
 		auto ctl = static_cast<uint8_t *>(callbackXE->tglObservationController);
