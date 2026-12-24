@@ -2,6 +2,8 @@
 
 # XePlus
 
+[![Donate with Airtm](https://img.shields.io/badge/Donate-Airtm-0A66FF?style=for-the-badge)](https://airtm.me/tsuchinaka)
+
 A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.9.0` base, released as **XePlus `0.0.5`**) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (`0.0.5`), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
 
 > **AI assistance:** AI wrote a lot of this. The diff was reviewed and the result was checked on real hardware before it was committed. If that ruins your day, the door is right there.
