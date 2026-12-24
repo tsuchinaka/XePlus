@@ -7,12 +7,16 @@
 - Opt-in `-wex-trace-accel-mmio`: from framebuffer registration on, prints each framebuffer register before its first read or write (400 lines at most), so a hard freeze leaves the last register on screen (`kern_tgl_mmio_trace.hpp`, #15).
 - `TGLTimeoutFallbackStatus` gains two words: repeats that came too late to count, and the longest repeat interval that did count.
 
+- Opt-in `wexpl1=<8..28>`: sustained package power cap in watts, kept across sleep and power profiles. If firmware booted a lower configurable-TDP level, it is set back to nominal when unlocked (`WEXConfigTdp`). On an HP 240 G8 caps below 15 W are enforced, but higher ones do not raise power (see Fixed); the configurable-TDP switch has not been exercised on hardware.
+- `debug.xepm.mch_pl1_mw` (0 = not reachable) and the `WEXRaplProbe` property show the second copy of the power limit.
+
 ### Changed
 
 - The `GPU_TICKS` (`0x2910`) skip is now automatic on Tiger Lake-H GT1 (`9A60`/`9A68`/`9A70`); `-wex-read-gputicks` restores the native read (#15).
 
 ### Fixed
 
+- Package power limit: the MCHBAR copy is now also looked up at the DSDT address and through the thermal device, and is only written after its unit register matches MSR `0x606`. A mirror that firmware left switched off (PL1 0) used to be treated as missing. On an HP 240 G8 this does not raise package power: it stayed at 15 W with PL1 at 22 W and PL2 at 35 W in both copies, configurable TDP at nominal, and MSR `0x64F` reporting PL2/PL3 as the active limit. The source of that limit is unknown.
 - Tiger Lake timeout fallback: the window for consecutive NULL results was 5 s, but the driver itself waits about 5 s per attempt, so repeats measured on a 9A49 arrived 5.4-6.4 s apart and almost never counted. It is now 20 s (WhateverXe #356). Not yet confirmed to recover a hang on hardware.
 
 ## 0.0.5

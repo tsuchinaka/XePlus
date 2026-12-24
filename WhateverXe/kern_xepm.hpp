@@ -43,10 +43,21 @@ constexpr uint32_t kMsrPp0Policy          = 0x63A;
 constexpr uint32_t kMsrPp1EnergyStatus    = 0x641;
 constexpr uint32_t kMsrPp1Policy          = 0x642;
 constexpr uint32_t kMsrPlatformPowerLimit = 0x65C;
+constexpr uint32_t kMsrConfigTdpLevel1    = 0x649; // [14:0] TDP in RAPL units, [23:16] ratio
+constexpr uint32_t kMsrConfigTdpLevel2    = 0x64A;
+constexpr uint32_t kMsrConfigTdpControl   = 0x64B; // [1:0] level (0 = nominal), [31] lock
 constexpr uint32_t kMchbarCfgOffset       = 0x48;
 constexpr uint32_t kMchbarRaplOffset      = 0x59A0;
 constexpr uint32_t kMchbarPageOffset      = 0x5000;
 constexpr uint32_t kMchbarInPageOff       = 0x9A0;
+constexpr uint32_t kMchbarUnitInPageOff   = 0x938; // PACKAGE_POWER_SKU_UNIT, same layout as MSR 0x606
+constexpr uint64_t kTglMchbarDefault      = 0xFEDC0000ULL; // DSDT MCHB on HP 240 G8
+
+// Where the live PACKAGE_RAPL_LIMIT mapping came from.
+constexpr uint32_t kMchSourceNone    = 0;
+constexpr uint32_t kMchSourceBridge  = 1; // 00:00.0 config 0x48
+constexpr uint32_t kMchSourceDefault = 2; // kTglMchbarDefault
+constexpr uint32_t kMchSourceThermal = 3; // 00:04.0 BAR0, the route Linux intel-rapl-mmio uses
 
 constexpr uint32_t kRaplPl1MinMw     = 8000;  // 8 W safety floor
 constexpr uint32_t kRaplPl1MaxMw     = 35000; // manual sysctl ceiling; profiles do not sustain this (it is the PL2 burst on this SKU)
@@ -160,10 +171,41 @@ inline bool isTglHostBridge(uint16_t vendor, uint16_t device) {
 inline uint64_t extractMchbarBase(uint64_t reg48) {
 	if ((reg48 & 1ULL) == 0ULL)
 		return 0ULL;
-	const uint64_t base = reg48 & ~0x7FFFULL;
-	if (base == 0ULL || base >= 0x100000000ULL)
-		return 0ULL;
-	return base;
+	// 39-bit field. raplUnitsMatch() decides whether the address is really MCHBAR.
+	return reg48 & 0x7FFFFF8000ULL;
+}
+
+inline bool isTglOnlyHostBridge(uint16_t vendor, uint16_t device) {
+	return isTglHostBridge(vendor, device) && (device & 0xFF00U) == 0x9A00U;
+}
+
+// The MMIO mirror must report the same power/energy/time units as MSR 0x606.
+// Nothing is written through a mapping that fails this.
+inline bool raplUnitsMatch(uint32_t mmioUnit, uint64_t msrUnit) {
+	constexpr uint32_t kMask = 0x000F1F0FU;
+	return mmioUnit != 0U && mmioUnit != 0xFFFFFFFFU && raplPowerUnitShift(msrUnit) != 0U &&
+	       (mmioUnit & kMask) == (static_cast<uint32_t>(msrUnit) & kMask);
+}
+
+// wexpl1=<watts>: package PL1 cap, 8..28 W. Anything else is ignored (0).
+inline int bootPl1Mw(int watts) {
+	return (watts >= static_cast<int>(kRaplPl1MinMw / 1000U) && watts <= static_cast<int>(kRaplPl1SafeMw / 1000U))
+		? watts * 1000 : 0;
+}
+
+// Firmware can boot the package in a configurable-TDP level below nominal (15 W on
+// the i3-1115G4, whose "Up" level is lower than its 28 W nominal). PL1 above that
+// level has no effect. Returns the control value to write, or the input to leave it.
+inline uint64_t nominalTdpControl(uint64_t control, uint64_t level1, uint64_t level2, int wantMw, uint32_t shift) {
+	const uint32_t level = static_cast<uint32_t>(control & 3ULL);
+	if ((control & (1ULL << 31)) != 0ULL || level == 0U || level == 3U || wantMw <= 0)
+		return control;
+	const uint32_t levelMw = raplRawToMilliwatts(static_cast<uint32_t>((level == 1U ? level1 : level2) & 0x7FFFULL), shift);
+	return (levelMw != 0U && static_cast<uint32_t>(wantMw) > levelMw) ? (control & ~3ULL) : control;
+}
+
+inline int capPl1Mw(int pl1Mw, int bootCapMw) {
+	return (bootCapMw > 0 && pl1Mw > bootCapMw) ? bootCapMw : pl1Mw;
 }
 
 // Compute automatic PL1 target from silicon MSR_PKG_POWER_INFO TDP rating.

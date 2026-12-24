@@ -13,6 +13,8 @@ start = (root / 'WhateverXe/kern_start.cpp').read_text()
 assert 'PE_parse_boot_arg' not in provider and 'checkKernelArgument' not in provider
 # Guard the public namespace across every reader, including plugin arrays.
 external = {'-igfxdvmt', 'gfxrst', '-allow3d', '-disablegfxfirmware', '-xeguc-modo3'}
+# XNU reads any argument starting with '-' as a bare flag, so one that carries a value cannot use the prefix.
+valued = {'wexpl1'}
 used = set()
 for directory in ['WhateverXe', 'AppleIntelTGLCompat']:
     for path in (root / directory).iterdir():
@@ -22,8 +24,8 @@ for array, expected in [('Off', '-wexoff'), ('Debug', '-wexdbg'), ('Beta', '-wex
     body = re.search(r'bootarg' + array + r'\[\] \{(.*?)\}', start, re.S).group(1)
     assert re.findall(r'"([^"]+)"', body) == [expected]
     used.add(expected)
-assert external <= used
-assert all(name.startswith('-wex') or name in external for name in used), used
+assert external | valued <= used
+assert all(name.startswith('-wex') or name in external | valued for name in used), used
 assert not (root / 'WhateverXe/kern_boot_args.hpp').exists()
 # Keep the complete diagnostic namespace regression independent of user docs.
 names = json.loads((root / 'tests/fixtures/boot_argument_names.json').read_text())

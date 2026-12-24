@@ -209,7 +209,30 @@ int main() {
 		assert(!XEPM::isTglHostBridge(0x8086, 0x9A78));
 		assert(XEPM::extractMchbarBase(0xFEDC0001ULL) == 0xFEDC0000ULL);
 		assert(XEPM::extractMchbarBase(0xFEDC0000ULL) == 0ULL); // enable bit 0 clear
-		assert(XEPM::extractMchbarBase(0x100000001ULL) == 0ULL); // >= 4 GiB rejected
+		assert(XEPM::extractMchbarBase(0x6000000001ULL) == 0x6000000000ULL); // 39-bit field
+		assert(XEPM::isTglOnlyHostBridge(0x8086, 0x9A04));
+		assert(!XEPM::isTglOnlyHostBridge(0x8086, 0x4621));
+		// Only a page whose unit register agrees with MSR 0x606 may be written
+		assert(XEPM::raplUnitsMatch(0x000A0E03U, 0x000A0E03ULL));
+		assert(!XEPM::raplUnitsMatch(0U, 0x000A0E03ULL));
+		assert(!XEPM::raplUnitsMatch(0xFFFFFFFFU, 0x000A0E03ULL));
+		assert(!XEPM::raplUnitsMatch(0x000A0E02U, 0x000A0E03ULL));
+		assert(!XEPM::raplUnitsMatch(0xFFFFFFFFU, 0xFFFFFFFFULL));
+		// wexpl1=<watts>
+		assert(XEPM::bootPl1Mw(22) == 22000 && XEPM::bootPl1Mw(28) == 28000 && XEPM::bootPl1Mw(8) == 8000);
+		assert(XEPM::bootPl1Mw(0) == 0 && XEPM::bootPl1Mw(29) == 0 && XEPM::bootPl1Mw(-5) == 0 && XEPM::bootPl1Mw(22000) == 0);
+		assert(XEPM::capPl1Mw(28000, 22000) == 22000 && XEPM::capPl1Mw(15000, 22000) == 15000 && XEPM::capPl1Mw(28000, 0) == 28000);
+		// Configurable TDP: i3-1115G4 levels are 12 W (1) and 15 W (2), nominal 28 W
+		assert(XEPM::nominalTdpControl(2, 0x00110060, 0x00160078, 22000, 3U) == 0);
+		assert(XEPM::nominalTdpControl(1, 0x00110060, 0x00160078, 22000, 3U) == 0);
+		assert(XEPM::nominalTdpControl(2, 0x00110060, 0x00160078, 15000, 3U) == 2); // cap not above the level
+		assert(XEPM::nominalTdpControl(2, 0x00110060, 0x00160078, 0, 3U) == 2);     // no wexpl1
+		assert(XEPM::nominalTdpControl(0x80000002ULL, 0x00110060, 0x00160078, 22000, 3U) == 0x80000002ULL); // locked
+		assert(XEPM::nominalTdpControl(0, 0x00110060, 0x00160078, 22000, 3U) == 0);
+		assert(XEPM::nominalTdpControl(3, 0x00110060, 0x00160078, 22000, 3U) == 3);
+		assert(XEPM::nominalTdpControl(2, 0, 0, 22000, 3U) == 2);
+		// Stock mirror 15/35 W -> 22 W, PL2 untouched
+		assert(XEPM::computePkgPowerLimit(0x0042811800DD8078ULL, 22000, -1, 3U) == 0x0042811800DD80B0ULL);
 
 		// Policy weights
 		assert(XEPM::sanitizePolicyWeight(0) == 0);
