@@ -4,11 +4,11 @@
 
 [![Donate with Airtm](https://img.shields.io/badge/Donate-Airtm-0A66FF?style=for-the-badge)](https://airtm.me/tsuchinaka)
 
-A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.9.0` base, released as **XePlus `0.0.5`**) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (`0.0.5`), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
+A fork of [WhateverXe](https://github.com/b00t0x/WhateverXe) (`0.9.0` base, released as **XePlus `0.0.6`**) paired with [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics) (`0.0.6`), focused on Tiger Lake-U UHD Graphics G4 (`8086:9A78`), power management, stability fixes, and Metal 14 / Vulkan compatibility.
 
 > **AI assistance:** AI wrote a lot of this. The diff was reviewed and the result was checked on real hardware before it was committed. If that ruins your day, the door is right there.
 
-> **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia and macOS 26.7.3 Tahoe). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The OpenCore kext builds as `XePlus.kext` (`com.tsuchinaka.XePlus`, `0.0.5`), while keeping the `org.b00t0x.AppleIntelTGLCompat` provider ABI (`0.5.0`) so signed Graphics payloads continue working cleanly in AuxKC.
+> **Test status:** Everything added in this fork has been verified on an **HP 240 G8** (Core i3-1115G4, UHD G4 `8086:9A78` rev `0x01` B0, 16 GB DDR4, macOS 15.8.3 Sequoia and macOS 26.7.3 Tahoe). Broad support for other Tiger Lake, Alder Lake, and Raptor Lake GPUs/CPUs inherits upstream [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) and adds guarded opt-in hooks, but is **untested** outside the HP 240 G8. The OpenCore kext builds as `XePlus.kext` (`com.tsuchinaka.XePlus`, `0.0.6`), while keeping the `org.b00t0x.AppleIntelTGLCompat` provider ABI (`0.5.0`) so signed Graphics payloads continue working cleanly in AuxKC.
 
 [CHANGELOG](CHANGELOG.md)
 
@@ -86,12 +86,13 @@ All changes are guarded so non-G4 / non-B0 setups keep upstream behavior unless 
    | `-wex-read-gputicks` | Turns off the automatic `GPU_TICKS` (`0x2910`) skip on Tiger Lake-H GT1 (`9A60`/`9A68`/`9A70`), where that read freezes the boot (`WhateverXeSkipGPUTicks=Yes` when skipping; `-wex-skip-gputicks` forces it on other devices) |
    | `-wex-trace-accel-mmio` | Freeze while the accelerator starts → prints each framebuffer register before it is first touched; photograph the last lines |
    | `-wex-vp9` | Hardware VP9 decode with XePlus-Graphics `0.0.2` on Tahoe → publish `IOGVAXDecode=2` and VP9 decode capabilities |
+   | `wexpl1=<8..28>` | Sustained package power cap in watts, kept across sleep and power profiles. On the HP 240 G8, caps below 15 W hold; higher values do not raise power |
    | `-wex-no-edp` | Desktops/mini PCs with no internal panel |
    | `-allow3d -disablegfxfirmware` | Testing Alder Lake-N |
    | `-igfxdvmt` (+ `framebuffer-patch-enable = 01000000`, `framebuffer-stolenmem = 0000C003` on `IGPU`) | DVMT locked at `60MB` instead of `96MB` (step 4) |
 
 4. Set **DVMT Pre-Allocated** to `96MB` in BIOS. If locked at `60MB`, use the `-igfxdvmt` row above.
-5. Boot macOS, install the matching [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics/releases) (`0.0.2`) package, and reboot.
+5. Boot macOS, install the matching [XePlus-Graphics](https://github.com/tsuchinaka/XePlus-Graphics/releases) (`0.0.6`) package, and reboot.
 
 Supported macOS versions follow upstream `0.9.0`: Big Sur (`11.7.11`), Monterey (`12.7.6`), Ventura (`13.7.8`), Sonoma (`14.8.9`), Sequoia (`15.8.x`), and Tahoe (`26.7+`). See [docs/device-selection.md](docs/device-selection.md) for PCI IDs.
 

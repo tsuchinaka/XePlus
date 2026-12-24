@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.0.6
+
+Update XePlus to 0.0.6 (based on WhateverXe 0.9.0). Pair with XePlus-Graphics 0.0.6 (0.0.2+ compatible).
+
+> **Hardware test warning:** This release has only been tested on an **HP 240 G8** with an **Intel Core i3-1115G4** and **Intel UHD Graphics G4 (`8086:9A78`)**. Other GPUs, CPUs, laptops, and configurations are untested; use at your own risk. The Tiger Lake-H GT1 change below has **not** been tested on that hardware by the author.
+
+### Highlights
+
+- Tiger Lake-H GT1 skips the register read that froze boot, without needing a boot argument.
+- The Tiger Lake timeout fallback now counts repeated timeouts as they actually arrive.
+- Safer handling of the second copy of the package power limit, and an optional sustained power cap.
+
 ### Added
 
 - Opt-in `-wex-trace-accel-mmio`: from framebuffer registration on, prints each framebuffer register before its first read or write (400 lines at most), so a hard freeze leaves the last register on screen (`kern_tgl_mmio_trace.hpp`, #15).
@@ -18,6 +30,16 @@
 
 - Package power limit: the MCHBAR copy is now also looked up at the DSDT address and through the thermal device, and is only written after its unit register matches MSR `0x606`. A mirror that firmware left switched off (PL1 0) used to be treated as missing. On an HP 240 G8 this does not raise package power: it stayed at 15 W with PL1 at 22 W and PL2 at 35 W in both copies, configurable TDP at nominal, and MSR `0x64F` reporting PL2/PL3 as the active limit. The source of that limit is unknown.
 - Tiger Lake timeout fallback: the window for consecutive NULL results was 5 s, but the driver itself waits about 5 s per attempt, so repeats measured on a 9A49 arrived 5.4-6.4 s apart and almost never counted. It is now 20 s (WhateverXe #356). Not yet confirmed to recover a hang on hardware.
+
+### Known issues
+
+- Tiger Lake-H GT1 still does not reach a working desktop on the one machine reported (`9A68`, #15).
+- Two shutdown stalls were logged on the test machine on 2026-12-23. The cause is unknown.
+
+### Compatibility
+
+- Pair with XePlus-Graphics 0.0.6 (0.0.2+ compatible). VP9 hardware decode requires Graphics 0.0.2+ and boot-arg `-wex-vp9`.
+- macOS support follows WhateverXe 0.9.0: Big Sur (`11.7.11`), Monterey (`12.7.6`), Ventura (`13.7.8`), Sonoma (`14.8.9`), Sequoia (`15.8.x`), Tahoe (`26.7+`).
 
 ## 0.0.5
 
