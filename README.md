@@ -1,3 +1,6 @@
+> [!WARNING]
+> **Deprecated:** This repository is deprecated and no longer maintained. Please support the **XeGfx** repository instead: https://github.com/rodgod-rr/XeGfx-intel-drivers
+
 ![XePlus](docs/banner.png)
 
 # XePlus
